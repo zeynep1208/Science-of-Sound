@@ -61,9 +61,7 @@ SPECIES: list[Species] = [
     Species(name="Balaenoptera borealis",       nickname= "Sei Whale",                  f_min=30,   f_max=100,  source_level=177, calling_depth=25, max_depth=300, detection_threshold=0.0),
     Species(name="Balaenoptera acutorostrata",  nickname= "Minke Whale",                f_min=50,   f_max=400,  source_level=165, calling_depth=20, max_depth=200, detection_threshold=0.0),
     Species(name="Megaptera novaeangliae",      nickname= "Humpback Whale",             f_min=80,   f_max=4000, source_level=175, calling_depth=25, max_depth=300, detection_threshold=0.0),
-    Species(name="Eubalaena glacialis",         nickname= "North Atlantic Right Whale", f_min=50,   f_max=250,  source_level=170, calling_depth=15, max_depth=200, detection_threshold=0.0),
-    Species(name="Globicephala melas",          nickname= "Long-finned pilot whale",    f_min=50,   f_max=1000, source_level=180, calling_depth=30, max_depth=400, detection_threshold=0.0),
-    Species(name="Hyperoodon ampullatus",       nickname= "Northern bottlenose whale",  f_min=1000, f_max=8000, source_level=160, calling_depth=20, max_depth=800, detection_threshold=0.0),]
+    Species(name="Eubalaena glacialis",         nickname= "North Atlantic Right Whale", f_min=50,   f_max=250,  source_level=170, calling_depth=15, max_depth=200, detection_threshold=0.0),]
 
 # Ship types FILL IN RIGHT VALUES       (name, f_min, f_max, spectral level,  f_ref, rolloff)
 SHIPS: list[ShipClass] = [
@@ -346,9 +344,151 @@ def run_scenarios(species_list=None, ships=None, distances=None, ocean=None):   
 
 # ----------------------------------------------------------------------
 # 8. Plots
-def plot_ssp_with_depths(): ...      # sound speed, SOFAR axis, whale depths
-def plot_spectra_overlap(): ...      # call bands vs ship vs ambient (log f)
-def plot_range_per_species(): ...    # range with vs. without ship
+INK, INK_2, GRID, AXIS = "#191919", "#666666", "#e7e7e7", "#c2c2c2"            # text, secondary text, gridlines, axes
+SHIP_COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2"]   # fixed order: one colour per ship in SHIPS
+DISTANCE_COLORS = ["#0e3d7e", "#1b64be", "#338ced", "#84b9f3"]                # one hue, closer ship = darker
+BAND_COLOR = "#9c9c9c"                                                       # neutral, so call bands don't look like a ship
+
+PLOT_STYLE = {
+    "font.family": ["Segoe UI", "DejaVu Sans"], "font.size": 9,
+    "axes.edgecolor": AXIS, "axes.labelcolor": INK_2, "axes.titlecolor": INK,
+    "axes.titlesize": 10, "axes.titleweight": "bold", "axes.titlelocation": "left",
+    "axes.spines.top": False, "axes.spines.right": False,
+    "axes.grid": True, "grid.color": GRID, "grid.linewidth": 0.6,
+    "xtick.color": INK_2, "ytick.color": INK_2, "legend.frameon": False,
+}
+
+
+def plot_ssp_with_depths(ocean=None, species_list=None, ships=None):     # sound speed, SOFAR axis, whale and ship depths
+    ocean = OCEAN if ocean is None else ocean
+    species_list = SPECIES if species_list is None else species_list
+    ships = SHIPS if ships is None else ships
+
+    # Group species by calling depth, so several whales at the same depth share one label
+    by_depth = {}
+    for sp in species_list:
+        by_depth.setdefault(sp.calling_depth, []).append(sp.nickname)
+    ship_depths = sorted({ship.depth for ship in ships})
+    zoom = 2*max(list(by_depth) + ship_depths)                                 # depth of the zoomed panel
+
+    with plt.rc_context(PLOT_STYLE):
+        fig, (ax_full, ax_top) = plt.subplots(1, 2, figsize=(11, 5.5), gridspec_kw=dict(width_ratios=[1, 1.3]))
+
+        # Left: the whole water column
+        z = np.linspace(0, ocean.water_depth, 500)
+        ax_full.plot(sound_speed_profile(z, ocean), z, color=INK, lw=2)
+        ax_full.axhline(ocean.sofar_axis_depth, color=INK_2, ls="--", lw=1)
+        ax_full.annotate(f"SOFAR axis ({ocean.sofar_axis_depth:g} m)", (1, ocean.sofar_axis_depth), xycoords=("axes fraction", "data"),
+                         xytext=(-4, -4), textcoords="offset points", ha="right", va="top", color=INK_2)
+        ax_full.axhspan(0, zoom, color=GRID, lw=0)
+        ax_full.annotate(f"top {zoom:g} m, enlarged on the right", (0, zoom), xycoords=("axes fraction", "data"),
+                         xytext=(4, -4), textcoords="offset points", ha="left", va="top", color=INK_2)
+        ax_full.set_ylim(ocean.water_depth, 0)
+        ax_full.set(title="Munk sound speed profile", xlabel="Sound speed (m/s)", ylabel="Depth (m)")
+
+        # Right: the top of the column, where the whales call and the ships make noise
+        z = np.linspace(0, zoom, 200)
+        ax_top.plot(sound_speed_profile(z, ocean), z, color=INK, lw=2)
+        for depth, names in sorted(by_depth.items()):
+            c = sound_speed_profile(depth, ocean)
+            ax_top.plot(c, depth, "o", ms=8, color=INK, mec="white", mew=2, zorder=3)
+            ax_top.annotate(f"{depth:g} m: " + ", ".join(names), (c, depth), xytext=(10, 0), textcoords="offset points",
+                            va="center", color=INK)
+        for depth in ship_depths:
+            c = sound_speed_profile(depth, ocean)
+            ax_top.plot(c, depth, "v", ms=9, color=INK_2, mec="white", mew=2, zorder=3)
+            ax_top.annotate(f"{depth:g} m: ship propeller", (c, depth), xytext=(10, 0), textcoords="offset points",
+                            va="center", color=INK_2)
+        c_top = sound_speed_profile(z, ocean)
+        ax_top.set_xlim(c_top.min() - 0.05*np.ptp(c_top), c_top.max() + 1.6*np.ptp(c_top))   # room for the labels on the right
+        ax_top.set_ylim(zoom, 0)
+        ax_top.set(title=f"Top {zoom:g} m: whale calling depths and ship noise depth", xlabel="Sound speed (m/s)", ylabel="Depth (m)")
+
+        fig.tight_layout()
+    return fig
+
+
+def plot_spectra_overlap(ocean=None, species_list=None, ships=None, r_ship=10_000, listener_depth=25.0):   # call bands vs ship vs ambient (log f)
+    # Ship spectra are drawn as RECEIVED at r_ship (m), so they can be compared with the ambient noise at the whale
+    ocean = OCEAN if ocean is None else ocean
+    species_list = SPECIES if species_list is None else species_list
+    ships = SHIPS if ships is None else ships
+    f = FREQUENCIES
+
+    with plt.rc_context(PLOT_STYLE):
+        fig, (ax, ax_band) = plt.subplots(2, 1, sharex=True, figsize=(11, 7.5), gridspec_kw=dict(height_ratios=[2.2, 1]))
+
+        for ship, color in zip(ships, SHIP_COLORS):
+            received = ship_source(ship, f) - transmission_loss(r_ship, f, ocean, z_src=ship.depth, z_rcv=listener_depth)
+            ax.plot(f, np.where(np.isfinite(received), received, np.nan), color=color, lw=1.8, label=ship.name)
+        ambient = ambient_noise(f, ocean)
+        ax.plot(f, ambient, color=INK, lw=2.5, label="Ambient noise (no ship)")
+        ax.set_ylim(bottom=np.min(ambient) - 15)                                # ship curves far below the ambient noise don't matter
+        ax.set(title=f"Ship noise received at {r_ship/1000:g} km vs. ambient noise (sea state {ocean.sea_state})",
+               xlabel="Frequency (Hz)", ylabel="Spectrum level (dB re 1 µPa²/Hz)")
+        ax.tick_params(labelbottom=True)                                        # shared x axis: show the numbers on both panels
+        ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1), labelcolor=INK)
+
+        # Call bands, one row per species, lowest band on top
+        order = sorted(species_list, key=lambda sp: (sp.f_min, sp.f_max))
+        y = np.arange(len(order))
+        ax_band.barh(y, [sp.f_max - sp.f_min for sp in order], left=[sp.f_min for sp in order], height=0.6, color=BAND_COLOR)
+        ax_band.set_yticks(y, [sp.nickname for sp in order])
+        ax_band.set_ylim(len(order) - 0.5, -0.5)
+        ax_band.grid(axis="y", visible=False)
+        ax_band.set(title="Call bands", xscale="log", xlabel="Frequency (Hz)", ylabel="Species", xlim=(f[0], f[-1]))
+
+        fig.tight_layout()
+    return fig
+
+
+def plot_range_per_species(results=None):    # range with vs. without ship, one panel per ship type
+    results = run_scenarios() if results is None else results
+    nicknames = {sp.name: sp.nickname for sp in SPECIES}
+    species = list(dict.fromkeys(results.species))                             # keep table order
+    ships = [s for s in dict.fromkeys(results.ship) if s != "none"]
+    distances = sorted(results.ship_distance_km.dropna().unique())
+    baseline = results[results.ship == "none"].set_index("species").range_km[species]
+    y = np.arange(len(species))
+    grid_end = RANGES[-1]/1000
+
+    with plt.rc_context(PLOT_STYLE):
+        ncols = 3
+        nrows = int(np.ceil(len(ships)/ncols))
+        fig, axes = plt.subplots(nrows, ncols, sharex=True, sharey=True, squeeze=False,
+                                 figsize=(5.2*ncols, 0.4*len(species)*nrows + 2.5))
+
+        for ax, ship in zip(axes.flat, ships):
+            sub = results[results.ship == ship]
+            # Hairline from the shortest range with this ship to the range without a ship
+            shortest = sub.groupby("species").range_km.min()[species]
+            ax.hlines(y, shortest, baseline, color=AXIS, lw=1, zorder=1)
+            for d, color in zip(distances, DISTANCE_COLORS):
+                r = sub[sub.ship_distance_km == d].set_index("species").range_km[species]
+                ax.scatter(r, y, s=36, color=color, edgecolors="white", linewidths=1.5, zorder=3, label=f"Ship at {d:g} km")
+            ax.scatter(baseline, y, s=70, facecolors="none", edgecolors=INK, linewidths=1.5, zorder=4, label="No ship")
+            ax.axvline(grid_end, color=INK_2, ls=":", lw=1, zorder=0)
+            ax.set_title(ship)
+            ax.grid(axis="y", visible=False)
+
+        for ax in axes.flat[len(ships):]:                                       # empty panels
+            ax.set_visible(False)
+
+        ax = axes[0, 0]
+        ax.set_xscale("log")
+        ax.set_yticks(y, [nicknames.get(s, s) for s in species])
+        ax.set_ylim(len(species) - 0.5, -0.5)
+        for a in axes.flat[:len(ships)]:                                        # every panel gets its own numbers and labels
+            a.tick_params(labelleft=True, labelbottom=True)
+            a.set(xlabel="Communication range (km)", ylabel="Species")
+
+        handles, labels = ax.get_legend_handles_labels()
+        fig.suptitle("Communication range with and without a ship", x=0.01, ha="left", fontweight="bold", color=INK, fontsize=11)
+        fig.legend(handles[::-1], labels[::-1], loc="upper left", bbox_to_anchor=(0.01, 0.955), ncol=len(handles), labelcolor=INK)
+        fig.text(0.01, 0.005, f"Dotted line: end of the range grid ({grid_end:,.0f} km). A range there is a lower limit.",
+                 color=INK_2, ha="left", va="bottom")
+        fig.tight_layout(rect=(0, 0.03, 1, 0.92))
+    return fig
 
 # ----------------------------------------------------------------------
 # Main
@@ -358,5 +498,5 @@ if __name__ == "__main__":
     results.to_csv("results.csv", index=False)
     plot_ssp_with_depths()
     plot_spectra_overlap()
-    plot_range_per_species()
+    plot_range_per_species(results)
     plt.show()
