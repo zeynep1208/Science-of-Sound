@@ -51,28 +51,24 @@ class OceanParams:
     scale_depth: float = 1300.0        # m, Munk scale depth B (NOT the axis depth)
 
 
-# Whale species FILL IN RIGHT VALUES    (name, f_min, f_max, SL, call depth, max depth,  DT)
 SPECIES: list[Species] = [
-    Species(name="Balaenoptera musculus",f_min=15, f_max=19,   source_level=189, calling_depth=30, max_depth=..., detection_threshold=...),
-    Species(name="...",                  f_min=..., f_max=...,   source_level=..., calling_depth=..., max_depth=..., detection_threshold=...),
-    Species(name="...",                  f_min=..., f_max=...,   source_level=..., calling_depth=..., max_depth=..., detection_threshold=...),
-    Species(name="...",                  f_min=..., f_max=...,   source_level=..., calling_depth=..., max_depth=..., detection_threshold=...),]
-
-# Ship types FILL IN RIGHT VALUES       (name, f_min, f_max, spectral level,  f_ref, rolloff)
-SHIPS: list[ShipClass] = [
-    ShipClass(name="Cruise ship",        f_min=..., f_max=..., spectral_level=..., f_ref=..., rolloff=...),
-    ShipClass(name="Container ship",     f_min=14.1, f_max=22.4, spectral_level=160.43, f_ref=100, rolloff=-20),
-    ShipClass(name="...",                f_min=..., f_max=..., spectral_level=..., f_ref=..., rolloff=...),
-    ShipClass(name="...",                f_min=..., f_max=..., spectral_level=..., f_ref=..., rolloff=...),
+    Species(name="North Atlantic blue whale", f_min=15.0, f_max=19.0, source_level=189.0,
+            calling_depth=30.0, max_depth=315.0, detection_threshold=0.0),
 ]
 
-# Ocean FILL IN RIGHT VALUES
+SHIPS: list[ShipClass] = [
+    ShipClass(name="Container ship", f_min=14.1, f_max=20_000.0, spectral_level=160.43, f_ref=100.0, rolloff=-20.0),
+    ShipClass(name="Cruise ship",    f_min=14.1, f_max=20_000.0, spectral_level=157.84, f_ref=100.0, rolloff=-20.0),
+]
+
 OCEAN = OceanParams(
-    sofar_axis_depth=1300,
-    water_depth=3519,
-    sea_state= 3,
-    shipping_activity= 0.5,
-    transition_range=1000,
+    sofar_axis_depth=1300.0,
+    water_depth=3519.0,
+    sea_state=3,
+    shipping_activity=0.5,
+    transition_range=1000.0,
+    c_axis=1500.0,
+    scale_depth=1300.0,
 )
 
 # Scenario settings (what run_scenarios loops over)
@@ -80,6 +76,27 @@ SHIP_DISTANCES = [1_000, 10_000, 50_000, 200_000]   # m
 FREQUENCIES = np.logspace(0, 4.5, 500)              # Hz, 1 Hz .. ~30 kHz
 RANGES = np.logspace(1, 6.5, 2000)                  # m, 10 m .. ~3000 km
 DEPTHS = np.linspace(0, OCEAN.water_depth, 500)     # m, for the sound speed plot
+
+# ----------------------------------------------------------------------
+# Helpers
+def band_frequencies(species, n=200):        # frequency grid over the call band, Hz
+    return np.linspace(species.f_min, species.f_max, n)
+
+
+def db_sum(*levels):                         # add levels in power; -inf counts as "nothing"
+    total = sum(10**(np.asarray(L, dtype=float)/10) for L in levels)
+    with np.errstate(divide="ignore"):       # all -inf -> log10(0) = -inf, without a warning
+        return 10*np.log10(total)
+
+
+def band_level(spectrum_db, f, axis=-1):     # integrate dB re 1 uPa^2/Hz over f -> dB re 1 uPa
+    integrate = getattr(np, "trapezoid", None) or np.trapz
+    power = 10**(np.asarray(spectrum_db, dtype=float)/10)
+    return 10*np.log10(integrate(power, f, axis=axis))
+
+
+def transmission_loss(r, f, ocean, z_src=None, z_rcv=None):   # single entry point for all losses
+    return transmission_loss_homogeneous(r, f, ocean)
 
 # ----------------------------------------------------------------------
 # 2. Ocean model
@@ -105,27 +122,6 @@ def sofar_axis_depth(latitude, z_ref=1200, lat_ref=30, slope=30, lat_max=65):   
     depth_value = z_ref - slope * (lat - lat_ref)
 
     return depth_value
-
-# ----------------------------------------------------------------------
-# Helpers (levels in dB)
-def integrate(y, x, axis=-1):         # trapezoid rule (works for numpy 1.x and 2.x)
-    trap = np.trapezoid if hasattr(np, "trapezoid") else np.trapz
-    return trap(y, x, axis=axis)
-
-
-def db_sum(*levels):                  # add levels in POWER, not in dB: 10*log10(sum(10^(L/10)))
-    power = sum(10**(np.asarray(L, dtype=float)/10) for L in levels)
-    with np.errstate(divide="ignore"):
-        return 10*np.log10(power)
-
-
-def band_level(spectrum_db, f, axis=-1):   # spectrum level (dB re 1 uPa^2/Hz) -> band level (dB re 1 uPa) over f
-    with np.errstate(divide="ignore"):
-        return 10*np.log10(integrate(10**(np.asarray(spectrum_db, dtype=float)/10), f, axis=axis))
-
-
-def band_frequencies(species, n=200):      # frequency grid over the call band (log spaced)
-    return np.logspace(np.log10(species.f_min), np.log10(species.f_max), n)
 
 # ----------------------------------------------------------------------
 # 3. Source models
@@ -178,7 +174,7 @@ def transmission_loss_homogeneous(r, f, ocean):  # spreading + Thorp absorption
     # Spreading
     r_not = ocean.transition_range
     spherical_loss = 20*np.log10(r)
-    cylindrical_loss = spherical_loss + 10*np.log10(r/r_not)                           # added to cylindrical for graph smoothness
+    cylindrical_loss = 20*np.log10(r_not) + 10*np.log10(r/r_not)                           # matches spherical at r_not, then grows 10*log10(r/r_not)
 
     geometrical_loss = np.where(r <= r_not, spherical_loss, cylindrical_loss)          # if statement (works with arrays) to see which geometry to use
 
@@ -190,38 +186,13 @@ def transmission_loss_homogeneous(r, f, ocean):  # spreading + Thorp absorption
 
     return total_loss
 
-def transmission_loss_sofar(r, f, ocean, z_src, z_rcv):  # transmission loss for sofar channel - c(z) dependency
-    r = np.array(r, dtype=float)
-    f = np.array(f, dtype=float)
 
-    z_axis = sofar_axis_depth(latitude=50) # just a testing value, need to change
-    src_range = abs(z_src-z_axis)
-    rcv_range = abs(z_rcv-z_axis)
-
-    # IF we want to do it with c(z) instead of depth: 
-    # c_src = sound_speed_profile(z_src, ocean)  
-    # c_rcv = sound_speed_profile(z_rcv, ocean)
-    # c_axis = sound_speed_profile(z_axis, ocean)
-    # src_range = abs(c_src-c_axis)
-    # rcv_range = abs(c_rcv-c_axis)
-
-    r_not = ocean.transition_range
-    spherical_hom = 20*np.log10(r)
-    cylindrical_hom = spherical_hom + 10*np.log10(r/r_not) 
-
-    weight_src = 1 / (1 + (src_range / ocean.scale_depth)**2)
-    weight_rcv = 1 / (1 + (rcv_range / ocean.scale_depth)**2)
-    mean_weight = (weight_src + weight_rcv)/2
-
-    f_thorp = f/1000
-    alpha = ((0.11 * f_thorp**2)/(1 + f_thorp**2)) + ((44 * f_thorp**2)/(4100 + f_thorp**2)) + (2.74 * 10**(-4) * f_thorp**2) + (0.003)
-    transmission = (mean_weight * cylindrical_hom + (1 - mean_weight) * spherical_hom) + (r/1000 * alpha)
-
-    return transmission
+def transmission_loss_sofar(): ... # transmission loss for sofar channel - c(z) dependency
 
 # ----------------------------------------------------------------------
 # 5. Ambient noise
 SEA_STATE_TO_WIND = {0: 0.5, 1: 2.0, 2: 4.0, 3: 6.0, 4: 8.5, 5: 11.0, 6: 14.0}   # m/s, approximate (sea state 0..6)
+
 
 def ambient_components(f, ocean):            # the 4 Wenz-style components, dB re 1 uPa^2/Hz
     # Empirical formulas (Coates / Lurton), f in kHz
@@ -248,7 +219,7 @@ def noise_with_ship(f, ship, r, ocean):      # add ship in POWER, integrate over
     if ship is None:
         return amb
 
-    ship_received = ship_source(ship, f) - transmission_loss_sofar(r, f, ocean)    # ship at surface, TL from ship to whale
+    ship_received = ship_source(ship, f) - transmission_loss(r, f, ocean)    # ship at surface, TL from ship to whale
     return db_sum(amb, ship_received)
 
 
@@ -262,7 +233,7 @@ def noise_level_in_band(species, ocean, ship=None, r_ship=None):   # noise in th
 def received_level(species, r, ocean):      # call level at distance r, dB re 1 uPa (band-integrated)
     f, spectrum = whale_source(species)
     r = np.atleast_1d(np.asarray(r, dtype=float))
-    tl = transmission_loss_sofar(r[:, None], f[None, :], ocean)              # shape (n_r, n_f)
+    tl = transmission_loss(r[:, None], f[None, :], ocean)              # shape (n_r, n_f)
 
     return band_level(spectrum[None, :] - tl, f, axis=-1)
 
@@ -322,11 +293,13 @@ def run_scenarios(species_list=None, ships=None, distances=None, ocean=None):   
 
     return pd.DataFrame(rows)
 
+
 # ----------------------------------------------------------------------
 # 8. Plots
 def plot_ssp_with_depths(): ...      # sound speed, SOFAR axis, whale depths
 def plot_spectra_overlap(): ...      # call bands vs ship vs ambient (log f)
 def plot_range_per_species(): ...    # range with vs. without ship
+
 
 # ----------------------------------------------------------------------
 # Main
@@ -337,3 +310,5 @@ if __name__ == "__main__":
     plot_spectra_overlap()
     plot_range_per_species()
     plt.show()
+    print(transmission_loss(100_000.0, 17.0, OCEAN))   # 80.30 -> fixed;  120.30 -> still the old line
+    
