@@ -9,11 +9,19 @@ Assumptions:
 """
 from __future__ import annotations
 from dataclasses import dataclass, replace
+from pathlib import Path
 from scipy.integrate import solve_ivp
 
 import numpy as np
 import matplotlib.pyplot as plt
 import pandas as pd
+
+# Output folders, relative to this file, so the script can be started from anywhere
+ROOT = Path(__file__).resolve().parent.parent
+FIG_DIR = ROOT / "outputs" / "figures"
+TABLE_DIR = ROOT / "outputs" / "tables"
+FIG_DIR.mkdir(parents=True, exist_ok=True)
+TABLE_DIR.mkdir(parents=True, exist_ok=True)
 
 
 # -----------------------------------------------------------------------
@@ -550,7 +558,7 @@ def plot_range_per_species(results=None):    # range with vs. without ship, one 
 if __name__ == "__main__":
     results = run_scenarios()
     print(results)
-    results.to_csv("results.csv", index=False)
+    results.to_csv(TABLE_DIR / "results.csv", index=False)
     plot_ssp_with_depths()
     plot_spectra_overlap()
     plot_range_per_species(results)
