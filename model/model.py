@@ -10,11 +10,13 @@ Assumptions:
 from __future__ import annotations
 from dataclasses import dataclass, replace
 from pathlib import Path
+import textwrap
 import time
 from scipy.integrate import solve_ivp
 
 import numpy as np
 import matplotlib.pyplot as plt
+from matplotlib.colors import LinearSegmentedColormap
 import pandas as pd
 
 
@@ -56,7 +58,7 @@ class OceanParams:
 
 
 # ======================================================================
-# INPUTS (edit here)
+# INPUTS (edit here before each run)
 # ======================================================================
 RUN_NAME = "baseline"     # results go to outputs/<RUN_NAME>/; use a new name to keep the results of earlier runs
 SHOW = False              # True: also open the figures in windows
@@ -96,6 +98,22 @@ SHIP_DISTANCES = [1_000, 10_000, 50_000, 200_000]   # m
 FREQUENCIES = np.logspace(0, 4.5, 500)              # Hz, 1 Hz .. ~30 kHz
 RANGES = np.logspace(1, 6.5, 2000)                  # m, 10 m .. ~3000 km
 DEPTHS = np.linspace(0, OCEAN.water_depth, 500)     # m, for the sound speed plot
+
+# Ship distance sweep and example figure
+SWEEP_DISTANCES = np.geomspace(1_000, 3_000_000, 60)   # m, ship-to-whale distance, ASSUMPTION
+NO_EFFECT_PCT = 95             # % of the no-ship range, ASSUMPTION, arbitrary threshold (99 % is within one range-grid step of 0.64 %)
+EXAMPLE_SHIP = "Container ship"                                     # ASSUMPTION, a name from SHIPS
+EXAMPLE_SPECIES = ["Blue whale", "North Atlantic Right Whale"]      # ASSUMPTION, two nicknames from SPECIES
+
+# Sensitivity of the no-ship range: one parameter is varied, the others keep their value above. All ASSUMPTION
+SENS_DT = [0, 5, 10]                         # dB, detection threshold (SNR), same for all species
+SENS_SEA_STATE = [0, 1, 2, 3, 4, 5, 6]
+SENS_R0 = [100, 1_000, 10_000]               # m, spherical -> cylindrical
+
+# Helmholtz solver check (validation of the uniform model, adds about 1 to 3 minutes to a run)
+RUN_SOLVER_CHECK = False       # True: run it and redraw solver_vs_uniform
+SOLVER_CHECK_FREQS = [25.0]    # Hz, ASSUMPTION (inside the blue and fin whale call bands); the figure shows the first one
+SOLVER_MAX_FREQ = 200.0        # Hz, ASSUMPTION: the solver is too slow above this
 
 # END OF INPUTS
 # ======================================================================
@@ -262,6 +280,7 @@ def transmission_loss_weighted(r, f, ocean, z_src, z_rcv):  # transmission loss 
 # 4.1 Helmholtz equation 
 
 def wave_number(f, z, ocean): 
+    """Complex wavenumber k [rad/m] at one depth z; the imaginary part is the Thorp absorption."""
     k = (2*np.pi*f)/sound_speed_profile(z, ocean)           # Real wavenumber k [rad/m] using depth-dependent sound speed c(z)
     k_complex = k + 1j*thorp_absorption(f)/8.686/1000       # Imaginary part adds Thorp absorption (converted from dB/km to Np/m)
 
@@ -269,6 +288,7 @@ def wave_number(f, z, ocean):
 
 
 def ode_couple(r, s, f, z, ocean, m):
+    """Right-hand side of p'' + (m/r) p' + k^2 p = 0 as a first-order system, at one fixed depth z."""
     # m = 2: spherical, m = 1: cylindrical 
     if m not in (1, 2):
         raise ValueError("m must be 2 (spherical) or 1 (cylindrical)")
@@ -284,6 +304,13 @@ def ode_couple(r, s, f, z, ocean, m):
 
 
 def helmholtz_solver(r_final, f, z, ocean, m, r_zero=1.0, p_zero=1.0):
+    """Solve the radial Helmholtz equation at ONE fixed depth z.
+
+    Validation tool for the uniform model, NOT a SOFAR model: depth enters only through k = w/c(z), which is
+    constant along r, so the result is spherical (m = 2) or cylindrical (m = 1) spreading plus absorption.
+    It cannot show sound being trapped in the channel.
+    For m = 1 the start slope is only accurate when k*r_zero >> 1, so do not start it at 1 m (see helmholtz_hybrid).
+    """
     # Solves the radially reduced Helmholtz equation p'' + (m/r)p' + k^2 p = 0
     # where p is pressure and depends of (r,t) -> t is made constant
 
@@ -311,6 +338,39 @@ def helmholtz_solver(r_final, f, z, ocean, m, r_zero=1.0, p_zero=1.0):
         raise RuntimeError(solver.message)
 
     return solver.t, solver.y[0]
+
+
+def helmholtz_hybrid(f, z, r_final, ocean):
+    """Spherical, then cylindrical Helmholtz solution at one depth z. Returns r [m] and complex p (p = 1 at 1 m)."""
+    # Stage 1: spherical (m = 2) from 1 m to r0 = transition_range.
+    # Stage 2: cylindrical (m = 1) from r0 to r_final, with p continuous at r0. helmholtz_solver starts it with
+    #          dp = (1j*k - 1/(2*r0))*p, which is accurate here because k*r0 is about 100 at 25 Hz (at 1 m it is only 0.1).
+    if f > SOLVER_MAX_FREQ:
+        raise ValueError(f"f = {f:g} Hz: the Helmholtz solver is too slow above SOLVER_MAX_FREQ = {SOLVER_MAX_FREQ:g} Hz")
+
+    r0 = ocean.transition_range
+    r_sph, p_sph = helmholtz_solver(r0, f, z, ocean, m=2)
+    r_cyl, p_cyl = helmholtz_solver(r_final, f, z, ocean, m=1, r_zero=r0, p_zero=p_sph[-1])
+
+    return np.concatenate([r_sph, r_cyl[1:]]), np.concatenate([p_sph, p_cyl[1:]])    # r0 is in both stages, keep it once
+
+
+def solver_vs_uniform_check(ocean, depths=(30.0, 1300.0), r_final=100_000.0):    # validation: solver TL vs uniform TL, 1 m .. r_final
+    # Returns one dict per frequency (empty list if RUN_SOLVER_CHECK is False); all TL and differences in dB
+    if not RUN_SOLVER_CHECK:
+        return []
+
+    checks = []
+    for f in SOLVER_CHECK_FREQS:
+        tl_solver = {}
+        for z in depths:
+            r, p = helmholtz_hybrid(f, z, r_final, ocean)                      # same r for every depth
+            tl_solver[z] = -20*np.log10(np.abs(p))
+        tl_uniform = transmission_loss_homogeneous(r, f, ocean)
+        checks.append(dict(f=f, r=r, tl_uniform=tl_uniform, tl_solver=tl_solver,
+                           max_diff={z: np.max(np.abs(tl - tl_uniform)) for z, tl in tl_solver.items()},
+                           depth_diff=np.max(np.abs(tl_solver[depths[0]] - tl_solver[depths[1]]))))
+    return checks
 
 # ----------------------------------------------------------------------
 # 5. Ambient noise
@@ -369,7 +429,11 @@ def communication_range(species, noise, ocean, ranges=RANGES, mode="contiguous")
     # mode "contiguous": the range up to where SNR FIRST drops below the threshold (safe choice when TL is not monotonic, e.g. SOFAR)
     # mode "max":        the largest range where SNR is above the threshold anywhere
     # If the call is still heard at the end of 'ranges', the last range is returned (so it is a lower limit)
-    ok = snr(species, ranges, noise, ocean) >= species.detection_threshold
+    return range_from_snr(snr(species, ranges, noise, ocean), species.detection_threshold, ranges, mode)
+
+
+def range_from_snr(snr_db, threshold, ranges=RANGES, mode="contiguous"):   # the range search of communication_range, for an SNR that is already known
+    ok = snr_db >= threshold
     if not ok[0]:
         return 0.0
     if mode == "max":
@@ -418,13 +482,59 @@ def run_scenarios(species_list=None, ships=None, distances=None, ocean=None):   
 
     return pd.DataFrame(rows)
 
+
+def run_sweep(ocean=None):                   # species x ship type x SWEEP_DISTANCES -> DataFrame
+    ocean = OCEAN if ocean is None else ocean
+
+    rows = []
+    for sp in SPECIES:
+        call = received_level(sp, RANGES, ocean)                               # does not depend on the ship, so compute it once
+        range_clean = range_from_snr(call - noise_level_in_band(sp, ocean), sp.detection_threshold)
+        for ship in SHIPS:
+            for d in SWEEP_DISTANCES:
+                noise = noise_level_in_band(sp, ocean, ship, d)
+                range_ship = range_from_snr(call - noise, sp.detection_threshold)
+                rows.append(dict(species=sp.name, ship=ship.name, ship_distance_km=d/1000, noise_db=noise, range_km=range_ship/1000,
+                                 range_pct=100*range_ship/range_clean if range_clean > 0 else np.nan))
+
+    return pd.DataFrame(rows)
+
+
+def no_effect_table(sweep):                  # smallest ship distance with range_pct >= NO_EFFECT_PCT, per species and ship type
+    rows = []
+    for (species, ship), sub in sweep.groupby(["species", "ship"], sort=False):
+        reached = sub[sub.range_pct >= NO_EFFECT_PCT]
+        rows.append(dict(species=species, ship=ship, no_effect_distance_km=reached.ship_distance_km.min(),    # NaN if not reached
+                         range_pct_at_max_distance=sub.loc[sub.ship_distance_km.idxmax(), "range_pct"]))
+
+    return pd.DataFrame(rows)
+
+
+def run_sensitivity(ocean=None):             # no-ship range for variations of one parameter at a time -> DataFrame
+    ocean = OCEAN if ocean is None else ocean
+    variants = ([("detection_threshold_db", v, [replace(sp, detection_threshold=v) for sp in SPECIES], ocean) for v in SENS_DT]
+                + [("sea_state", v, SPECIES, replace(ocean, sea_state=v)) for v in SENS_SEA_STATE]
+                + [("transition_range_m", v, SPECIES, replace(ocean, transition_range=v)) for v in SENS_R0])
+
+    rows = []
+    for parameter, value, species_list, oc in variants:
+        for sp in species_list:
+            noise = noise_level_in_band(sp, oc)
+            r = communication_range(sp, noise, oc)
+            rows.append(dict(parameter=parameter, value=value, species=sp.name, noise_db=noise, range_km=r/1000,
+                             range_is_lower_limit=r >= RANGES[-1]))
+
+    return pd.DataFrame(rows)
+
 # ----------------------------------------------------------------------
 # 8. Plots
 INK, INK_2, GRID, AXIS = "#191919", "#666666", "#e7e7e7", "#c2c2c2"            # text, secondary text, gridlines, axes
 SHIP_COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2"]   # fixed order: one colour per ship in SHIPS
+SPECIES_COLORS = SHIP_COLORS                                                 # same hex values, fixed order: one colour per species in SPECIES
 SHIP_STYLES = ["-", "-", "-", (0, (4, 3)), "-", "-", "-"]                     # bulk carriers dashed: they coincide with the cruise ship at 20-60 Hz
 LABEL_BOX = dict(boxstyle="square,pad=0.1", facecolor="white", edgecolor="none")   # keeps gridlines out of the text
 DISTANCE_COLORS = ["#0e3d7e", "#1b64be", "#338ced", "#84b9f3"]                # one hue, closer ship = darker
+HEAT_COLORS = ["#f2f7fd", "#84b9f3", "#338ced", "#1b64be", "#0e3d7e"]         # sequential, same hue as DISTANCE_COLORS, more = darker
 BAND_COLOR = "#9c9c9c"                                                       # neutral, so call bands don't look like a ship
 
 PLOT_STYLE = {
@@ -599,6 +709,150 @@ def plot_tl_vs_range(ocean=None, frequencies=(25, 100, 400), depth=30.0):    # u
     return fig
 
 
+def plot_solver_vs_uniform(check):           # check: one entry of solver_vs_uniform_check
+    r_km = check["r"]/1000
+
+    with plt.rc_context(PLOT_STYLE):
+        fig, (ax, ax_diff) = plt.subplots(2, 1, sharex=True, figsize=(8, 7), gridspec_kw=dict(height_ratios=[2, 1]))
+        ax.plot(r_km, check["tl_uniform"], color=INK, lw=1.5, label="Uniform model")
+        ax_diff.axhline(0, color=INK, lw=1)
+        # Open circles and crosses at alternating ranges, so the two depths don't hide each other
+        for i, ((z, tl), marker, color) in enumerate(zip(check["tl_solver"].items(), ("o", "x"), SHIP_COLORS)):
+            style = dict(color=color, marker=marker, ls="none", mfc="none")
+            ax.plot(r_km, tl, ms=6, mew=1.5, markevery=(12*i, 24), label=f"Solver, {z:g} m", **style)
+            ax_diff.plot(r_km, tl - check["tl_uniform"], ms=(6.5, 2.5)[i], mew=0.9, **style)   # no line: the points are too far apart to follow the oscillation
+        ax.set(xscale="log", xlabel="Range (km)", ylabel="Transmission loss (dB re 1 m)",
+               title=f"Helmholtz solver (constant sound speed) vs uniform model\n{check['f']:g} Hz")
+        ax.invert_yaxis()
+        ax.tick_params(labelbottom=True)
+        ax.legend(loc="upper right", labelcolor=INK, frameon=True, facecolor="white", edgecolor="none", framealpha=1)
+        ax_diff.set(title="Difference", xlabel="Range (km)", ylabel="Solver - uniform (dB)")
+        ax_diff.ticklabel_format(axis="y", style="sci", scilimits=(-2, 3), useMathText=True)
+        fig.tight_layout()
+    return fig
+
+
+def plot_range_vs_distance(sweep, ocean=None):    # range (% of no-ship range) vs ship distance, one panel per species
+    ocean = OCEAN if ocean is None else ocean
+    d_min, d_max = sweep.ship_distance_km.min(), sweep.ship_distance_km.max()
+
+    with plt.rc_context(PLOT_STYLE):
+        ncols = 3
+        nrows = int(np.ceil(len(SPECIES)/ncols))
+        fig, axes = plt.subplots(nrows, ncols, sharex=True, sharey=True, squeeze=False, figsize=(12, 3*nrows + 1.2))
+        for ax, sp in zip(axes.flat, SPECIES):
+            ax.axhline(100, color=INK, ls=":", lw=1.2, zorder=3, label="No ship (100 %)")   # on top: some ship lines are exactly 100 %
+            for ship, color, style in zip(SHIPS, SHIP_COLORS, SHIP_STYLES):
+                sub = sweep[(sweep.species == sp.name) & (sweep.ship == ship.name)]
+                ax.plot(sub.ship_distance_km, sub.range_pct, color=color, ls=style, lw=1.8, label=ship.name)
+            ax.set(title=sp.nickname, xscale="log", xlim=(d_min, d_max), ylim=(0, 105),
+                   xlabel="Ship distance (km)", ylabel="Range (% of no-ship range)")
+            ax.tick_params(labelleft=True, labelbottom=True)
+        for ax in axes.flat[len(SPECIES):]:                                     # empty panels
+            ax.set_visible(False)
+
+        handles, labels = axes[0, 0].get_legend_handles_labels()
+        fig.suptitle(f"Communication range vs. ship distance, {d_min:g}-{d_max:g} km ({model_label(ocean)})",
+                     x=0.01, ha="left", fontweight="bold", color=INK, fontsize=11)
+        fig.legend(handles, labels, loc="upper left", bbox_to_anchor=(0.005, 0.955), ncol=len(handles), labelcolor=INK)
+        fig.tight_layout(rect=(0, 0, 1, 0.92))
+    return fig
+
+
+def plot_received_vs_range(ocean=None, ship_distances=(1_000, 10_000, 100_000)):    # call level vs range, with the level needed to hear it
+    ocean = OCEAN if ocean is None else ocean
+    ship = next(s for s in SHIPS if s.name == EXAMPLE_SHIP)
+    r_end = 3_000_000                                                          # m, end of the x axis
+
+    with plt.rc_context(PLOT_STYLE):
+        fig, axes = plt.subplots(1, len(EXAMPLE_SPECIES), squeeze=False, figsize=(12, 5.6))
+        for ax, nickname in zip(axes.flat, EXAMPLE_SPECIES):
+            sp = next(s for s in SPECIES if s.nickname == nickname)
+            call = received_level(sp, RANGES, ocean)
+            ax.plot(RANGES/1000, call, color=SHIP_COLORS[1], lw=2.2, label="Received call level")
+
+            cases = [("No ship", INK, noise_level_in_band(sp, ocean))]
+            cases += [(f"{ship.name} at {d/1000:g} km", color, noise_level_in_band(sp, ocean, ship, d))
+                      for d, color in zip(ship_distances, DISTANCE_COLORS)]
+            for name, color, noise in cases:
+                needed = noise + sp.detection_threshold
+                r = communication_range(sp, noise, ocean)
+                ax.axhline(needed, color=color, lw=1.4, label=f"Noise + detection threshold: {name[0].lower() + name[1:]}")
+                ax.annotate(name, (1, needed), xycoords=("axes fraction", "data"), xytext=(4, 0), textcoords="offset points",
+                            ha="left", va="center", color=color)                # right of the axes, clear of the curve
+                if r > 0:
+                    ax.plot(r/1000, needed, "o", ms=8, mfc="white", mec=color, mew=1.8, zorder=4)
+                    ax.annotate(f"{r/1000:.3g} km" if r < 1e6 else f"{r/1000:.0f} km", (r/1000, needed), xytext=(-6, -6),
+                                textcoords="offset points", ha="right", va="top", color=color, fontweight="bold", zorder=5)
+            ax.set(title=nickname, xscale="log", xlim=(RANGES[0]/1000, r_end/1000), xlabel="Range (km)", ylabel="Level in the call band (dB re 1 µPa)")
+
+        handles, labels = axes[0, 0].get_legend_handles_labels()
+        fig.suptitle(f"Received call level vs. range ({model_label(ocean)})", x=0.01, ha="left", fontweight="bold", color=INK, fontsize=11)
+        fig.legend(handles, labels, loc="upper left", bbox_to_anchor=(0.005, 0.955), ncol=3, labelcolor=INK)
+        fig.tight_layout(rect=(0, 0, 1, 0.86))
+    return fig
+
+
+def plot_reduction_heatmap(results, ocean=None):    # % range reduction, species x ship type, one panel per ship distance in 'results'
+    ocean = OCEAN if ocean is None else ocean
+    with_ship = results[results.ship != "none"]
+    distances = sorted(with_ship.ship_distance_km.unique())
+    cmap = LinearSegmentedColormap.from_list("reduction", HEAT_COLORS)
+
+    with plt.rc_context(PLOT_STYLE):
+        fig, axes = plt.subplots(1, len(distances), sharey=True, squeeze=False, figsize=(12, 4.6), layout="constrained")
+        for ax, d in zip(axes.flat, distances):
+            table = with_ship[with_ship.ship_distance_km == d].pivot(index="species", columns="ship", values="reduction_pct")
+            table = table.loc[[sp.name for sp in SPECIES], [ship.name for ship in SHIPS]]
+            image = ax.imshow(table, cmap=cmap, vmin=0, vmax=100, aspect="auto")
+            for (i, j), value in np.ndenumerate(table.to_numpy()):
+                ax.text(j, i, f"{value:.1f}", ha="center", va="center", color="white" if value > 50 else INK)
+            ax.set_xticks(range(len(SHIPS)), [textwrap.fill(ship.name, 12) for ship in SHIPS])
+            ax.set_yticks(range(len(SPECIES)), [sp.nickname for sp in SPECIES])
+            ax.tick_params(length=0)
+            ax.grid(False)
+            ax.spines[:].set_visible(False)
+            ax.set(title=f"Ship at {d:g} km", xlabel="Ship type")
+        axes[0, 0].set_ylabel("Species")
+        bar = fig.colorbar(image, ax=axes, label="Range reduction (%)", pad=0.02)
+        bar.outline.set_visible(False)
+        fig.suptitle(f"Reduction of the communication range by a ship, in % ({model_label(ocean)})", x=0.01, ha="left",
+                     fontweight="bold", color=INK, fontsize=11)
+    return fig
+
+
+def plot_sensitivity(sensitivity, ocean=None):    # no-ship range vs detection threshold, sea state and r0
+    ocean = OCEAN if ocean is None else ocean
+    # parameter in the table, x label, scale to the plotted unit, baseline value(s)
+    panels = [("detection_threshold_db", "Detection threshold (SNR, dB)", 1, {sp.detection_threshold for sp in SPECIES}),
+              ("sea_state", "Sea state", 1, {ocean.sea_state}),
+              ("transition_range_m", "Transition range r0 (km)", 1/1000, {ocean.transition_range})]
+
+    with plt.rc_context(PLOT_STYLE):
+        fig, axes = plt.subplots(1, 3, sharey=True, figsize=(12, 5.2))
+        for ax, (parameter, label, scale, baselines) in zip(axes, panels):
+            for k, value in enumerate(baselines):
+                ax.axvline(value*scale, color=INK_2, ls=":", lw=1.2, label="Baseline value" if k == 0 else None)
+            for sp, color in zip(SPECIES, SPECIES_COLORS):
+                sub = sensitivity[(sensitivity.parameter == parameter) & (sensitivity.species == sp.name)]
+                x = sub.value*scale
+                limit = sub.range_is_lower_limit.to_numpy(dtype=bool)
+                ax.plot(x, sub.range_km, color=color, lw=1.8, marker="o", ms=5, markevery=list(np.flatnonzero(~limit)), label=sp.nickname)
+                ax.plot(x[limit], sub.range_km[limit], ls="none", marker="o", ms=10, mfc="none", mec=color, mew=1.8, zorder=4)
+            ax.set(title=label.split(" (")[0], xlabel=label, ylabel="No-ship communication range (km)", yscale="log")
+            ax.tick_params(labelleft=True)
+        axes[1].set_xticks(SENS_SEA_STATE)
+        axes[2].set_xscale("log")
+
+        handles, labels = axes[0].get_legend_handles_labels()
+        fig.suptitle(f"Sensitivity of the no-ship communication range ({model_label(ocean)})", x=0.01, ha="left", fontweight="bold", color=INK, fontsize=11)
+        fig.legend(handles, labels, loc="upper left", bbox_to_anchor=(0.005, 0.945), ncol=len(handles), labelcolor=INK)
+        fig.text(0.01, 0.01, f"Hollow marker: the call is still heard at the end of the range grid ({RANGES[-1]/1000:,.0f} km), so the range is a lower limit.",
+                 color=INK_2, ha="left", va="bottom")
+        fig.tight_layout(rect=(0, 0.04, 1, 0.9))
+    return fig
+
+
 def save_figure(fig, name):                  # PNG and PDF into FIG_DIR
     fig.savefig(FIG_DIR / f"{name}.png", dpi=200)
     fig.savefig(FIG_DIR / f"{name}.pdf")
@@ -606,7 +860,7 @@ def save_figure(fig, name):                  # PNG and PDF into FIG_DIR
 
 # ----------------------------------------------------------------------
 # 9. Run log and checks
-def check_lines(results, ocean):             # key numbers of one scenario table, to compare with CLAUDE.md
+def check_lines(results, ocean, solver_checks):   # key numbers of one scenario table, to compare with CLAUDE.md
     lines = [f"CHECK (water depth {ocean.water_depth:g} m, propagation {ocean.propagation})", "Uniform TL at 25 Hz:"]
     for r in (100, 1_000, 10_000, 100_000):
         lines.append(f"  {r/1000:>5g} km: {transmission_loss_homogeneous(r, 25.0, ocean):6.2f} dB")
@@ -629,13 +883,43 @@ def check_lines(results, ocean):             # key numbers of one scenario table
     lines += ["Scenario table:",
               f"  rows {len(results)}, NaN {nan_count} (other than ship_distance_km for 'none'), "
               f"zero ranges {int((results.range_km == 0).sum())}, lower-limit rows {int(results.range_is_lower_limit.sum())}"]
+
+    for check in solver_checks:
+        (z1, d1), (z2, d2) = check["max_diff"].items()
+        lines.append(f"Solver vs uniform at {check['f']:g} Hz: max difference at {z1:g} m = {d1:.4f} dB, at {z2:g} m = {d2:.4f} dB; "
+                     f"difference between the two depths = {check['depth_diff']:.4f} dB")
+        if not max(d1, d2, check["depth_diff"]) < 0.01:
+            lines.append("  WARNING: expected below 0.01 dB")
+    if not solver_checks:
+        lines.append("Solver check: skipped (RUN_SOLVER_CHECK = False)")
+    return lines
+
+
+def sweep_check_lines(sweep, no_effect, sensitivity):    # key numbers of the distance sweep and the sensitivity table
+    blue = "Balaenoptera musculus"
+    d_max = sweep.ship_distance_km.max()
+    lines = [f"Distance sweep: rows {len(sweep)}, NaN {int(sweep.isna().sum().sum())}",
+             f"Blue whale, smallest ship distance with range >= {NO_EFFECT_PCT:g} % of the no-ship range:"]
+    for row in no_effect[no_effect.species == blue].itertuples():
+        distance = f"not reached within {d_max:g} km" if np.isnan(row.no_effect_distance_km) else f"{row.no_effect_distance_km:.2f} km"
+        lines.append(f"  {row.ship:<30} {distance}   (range at {d_max:g} km: {row.range_pct_at_max_distance:.2f} %)")
+
+    lines.append("Blue whale, no-ship range_km:")
+    for parameter, values, label in (("detection_threshold_db", SENS_DT, "DT = {:g} dB"), ("sea_state", SENS_SEA_STATE, "sea state {:g}"),
+                                     ("transition_range_m", SENS_R0, "r0 = {:g} m")):
+        for value in (min(values), max(values)):
+            row = sensitivity[(sensitivity.species == blue) & (sensitivity.parameter == parameter) & (sensitivity.value == value)].iloc[0]
+            lines.append(f"  {label.format(value):<14} {row.range_km:8.2f}" + (" (lower limit, end of the range grid)" if row.range_is_lower_limit else ""))
     return lines
 
 
 def settings_lines(oceans):
     lines = ["SETTINGS", f"RUN_NAME: {RUN_NAME}", "Detection thresholds (SNR, dB): "
              + ", ".join(f"{sp.nickname} {sp.detection_threshold:g}" for sp in SPECIES),
-             "Ship distances (km): " + ", ".join(f"{d/1000:g}" for d in SHIP_DISTANCES)]
+             "Ship distances (km): " + ", ".join(f"{d/1000:g}" for d in SHIP_DISTANCES),
+             f"Solver check: {RUN_SOLVER_CHECK}, frequencies (Hz): " + ", ".join(f"{f:g}" for f in SOLVER_CHECK_FREQS),
+             f"Sweep: {len(SWEEP_DISTANCES)} ship distances, {SWEEP_DISTANCES[0]/1000:g}-{SWEEP_DISTANCES[-1]/1000:g} km, NO_EFFECT_PCT {NO_EFFECT_PCT:g}",
+             f"Sensitivity: DT {SENS_DT} dB, sea state {SENS_SEA_STATE}, r0 {SENS_R0} m"]
     for ocean in oceans:
         lines.append(f"Ocean: water depth {ocean.water_depth:g} m, propagation {ocean.propagation}, "
                      f"sea state {ocean.sea_state}, shipping activity {ocean.shipping_activity:g}")
@@ -661,8 +945,27 @@ def main():
     save_figure(plot_range_per_species(tables[0], OCEAN), "range_per_species")
     save_figure(plot_tl_vs_range(OCEAN), "tl_vs_range")
 
-    checks = check_lines(tables[0], OCEAN)
-    run_time = f"Run time: {time.perf_counter() - start:.1f} s"
+    # Distance sweep, example levels, heatmap and sensitivity
+    start_sweep = time.perf_counter()
+    sweep = run_sweep(OCEAN)
+    no_effect = no_effect_table(sweep)
+    sensitivity = run_sensitivity(OCEAN)
+    sweep.to_csv(TABLE_DIR / "sweep.csv", index=False)
+    no_effect.to_csv(TABLE_DIR / "no_effect_distance.csv", index=False)
+    sensitivity.to_csv(TABLE_DIR / "sensitivity.csv", index=False)
+    save_figure(plot_range_vs_distance(sweep, OCEAN), "range_vs_distance")
+    save_figure(plot_received_vs_range(OCEAN), "received_vs_range")
+    save_figure(plot_reduction_heatmap(run_scenarios(distances=[10_000, 100_000], ocean=OCEAN), OCEAN), "reduction_heatmap")
+    save_figure(plot_sensitivity(sensitivity, OCEAN), "sensitivity")
+    sweep_time = time.perf_counter() - start_sweep
+
+    # Validation of the uniform model (slow, see RUN_SOLVER_CHECK)
+    solver_checks = solver_vs_uniform_check(OCEAN)
+    if solver_checks:
+        save_figure(plot_solver_vs_uniform(solver_checks[0]), "solver_vs_uniform")
+
+    checks = check_lines(tables[0], OCEAN, solver_checks) + sweep_check_lines(sweep, no_effect, sensitivity)
+    run_time = f"Run time: {time.perf_counter() - start:.1f} s (sweep, example levels, heatmap and sensitivity: {sweep_time:.1f} s)"
     log = settings_lines(oceans) + [run_time, ""] + checks
     (RUN_DIR / "run_log.txt").write_text("\n".join(log) + "\n", encoding="utf-8")
     print("\n".join(checks + ["", run_time, f"Output: {RUN_DIR}"]))

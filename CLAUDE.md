@@ -21,7 +21,8 @@ two water depths (3519 m, and 5000 m as a placeholder).
   "wave". Do not start it unless asked. Ray tracing is only a cross-check, if time.
 
 ## Run and check
-- Run from the project root: `python model/model.py` (a few seconds with the uniform model).
+- Run from the project root: `python model/model.py` (about 1-3 minutes with the solver check, 10-14 s with
+  RUN_SOLVER_CHECK = False).
 - After every change, run it and show me the CHECK lines that the script prints. Expected with the
   current inputs (uniform model, detection threshold 5 dB):
   - Uniform TL at 25 Hz: 40.00 dB at 100 m, 60.00 at 1 km, 70.03 at 10 km, 80.31 at 100 km
@@ -29,11 +30,14 @@ two water depths (3519 m, and 5000 m as a placeholder).
   - No ship, noise_db: blue 88.31, fin 86.50, sei 88.95, minke 91.80, humpback 96.43, right whale 92.60
   - Blue whale, container ship at 1 km: noise_db 121.98, range_km 1.59, reduction 99.88 %
   - Scenario table for one depth: 150 rows, 0 NaN (other than ship_distance_km for "none"), 0 zero ranges, 0 lower-limit rows
+  - Solver vs uniform at 25 Hz (1 m to 100 km): max difference at 30 m, at 1300 m, and the difference between
+    the two depths are all below 0.01 dB (currently 0.0001 dB each). If one is larger, tell me; do not tune anything.
 - If a check changes and I did not ask for a change in physics or inputs, stop and tell me.
 - When I change inputs on purpose, tell me which checks moved and update the expected values here.
 - Quote numbers from the actual output. Never estimate or round them from memory.
 
 ## Rules
+- Never run git commands that change the repository (add, commit, tag, push, branch, checkout, reset, stash). I commit myself. Read-only git (status, diff, log, show) is fine. When a change is done, tell me what changed and suggest a commit message.
 - Everything stays in `model/model.py`. No extra modules, notebooks or config files.
 - All inputs sit in one block at the top, marked INPUTS. Do not change input values unless I ask.
 - Every input value has a comment with its source, or the word ASSUMPTION or PLACEHOLDER.
@@ -64,9 +68,12 @@ two water depths (3519 m, and 5000 m as a placeholder).
 1. Fixed: propagation = "sofar" no longer gives a NameError. It now calls `transmission_loss_weighted`,
    which is still only a placeholder (see 2). Values other than "uniform" or "sofar" raise a ValueError.
 2. `transmission_loss_weighted` is a placeholder without a source. It is not a SOFAR model.
-3. `helmholtz_solver` is never called. It solves p'' + (m/r) p' + k^2 p = 0 at one fixed depth, so it only
-   reproduces spherical or cylindrical spreading from 1 m. Depth enters through k only, so it cannot show
-   channel trapping. For m = 1 the start condition is inaccurate at small k*r. It is slow above about 1 kHz.
+3. `helmholtz_solver` is a validation tool for the uniform model, not a SOFAR model. It solves
+   p'' + (m/r) p' + k^2 p = 0 at one fixed depth. Depth enters through k only, so it reproduces spherical or
+   cylindrical spreading plus absorption and cannot show channel trapping. `helmholtz_hybrid` runs it as
+   spherical from 1 m to r0, then cylindrical from r0, because the m = 1 start condition is inaccurate at
+   small k*r (do not start m = 1 at 1 m). It is slow, so frequencies above SOLVER_MAX_FREQ (200 Hz) raise a
+   ValueError. RUN_SOLVER_CHECK = False skips the check; an older solver_vs_uniform figure then stays in place.
 4. detection_threshold = 5 dB: the source is not confirmed (an earlier version used 0).
 5. Placeholders: OCEAN_DEEP water depth 5000 m; most species and ship values have no source yet
    (see `data/sources.md`).
