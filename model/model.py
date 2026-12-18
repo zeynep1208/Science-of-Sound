@@ -10,24 +10,16 @@ Assumptions:
 from __future__ import annotations
 from dataclasses import dataclass, replace
 from pathlib import Path
+import time
 from scipy.integrate import solve_ivp
 
 import numpy as np
 import matplotlib.pyplot as plt
 import pandas as pd
 
-# Output folders, relative to this file, so the script can be started from anywhere
-ROOT = Path(__file__).resolve().parent.parent
-FIG_DIR = ROOT / "outputs" / "figures"
-TABLE_DIR = ROOT / "outputs" / "tables"
-FIG_DIR.mkdir(parents=True, exist_ok=True)
-TABLE_DIR.mkdir(parents=True, exist_ok=True)
-
 
 # -----------------------------------------------------------------------
-# 1. Input Data
-
-# Data structures
+# 1. Data structures (the input values are in the INPUTS block below)
 @dataclass
 class Species:
     name: str
@@ -37,7 +29,7 @@ class Species:
     source_level: float      # dB re 1 uPa @ 1 m
     calling_depth: float     # m
     max_depth: float         # m
-    detection_threshold: float = 0.0   # dB SNR needed to hear the call
+    detection_threshold: float = 0.0   # dB, SNR needed to hear the call
 
 
 @dataclass
@@ -63,7 +55,14 @@ class OceanParams:
     propagation: str = "uniform"       # "uniform" or "sofar"
 
 
-# Whale species            (name, nickname, f_min (Hz), f_max (Hz), SL (dB re 1 muPa @ 1m), call depth (m), max depth (m), DT (dB re 1 muPa))
+# ======================================================================
+# INPUTS (edit here)
+# ======================================================================
+RUN_NAME = "baseline"     # results go to outputs/<RUN_NAME>/; use a new name to keep the results of earlier runs
+SHOW = False              # True: also open the figures in windows
+
+# Whale species            (name, nickname, f_min (Hz), f_max (Hz), SL (dB re 1 uPa @ 1 m), call depth (m), max depth (m), DT (SNR in dB))
+# PLACEHOLDER values, TODO: add a source for each. The source of detection_threshold = 5 dB is not confirmed.
 SPECIES: list[Species] = [
     Species(name="Balaenoptera musculus",       nickname= "Blue whale",                 f_min=15,   f_max=40,   source_level=189, calling_depth=30, max_depth=500, detection_threshold=5),
     Species(name="Balaenoptera physalus",       nickname= "Fin whale",                  f_min=15,   f_max=30,   source_level=185, calling_depth=20, max_depth=470, detection_threshold=5),
@@ -72,7 +71,8 @@ SPECIES: list[Species] = [
     Species(name="Megaptera novaeangliae",      nickname= "Humpback Whale",             f_min=80,   f_max=3000, source_level=160, calling_depth=20, max_depth=616, detection_threshold=5),
     Species(name="Eubalaena glacialis",         nickname= "North Atlantic Right Whale", f_min=50,   f_max=510,  source_level=170, calling_depth=10, max_depth=300, detection_threshold=5),]
 
-# Ship types               (name, f_min, f_max, spectral level,  f_ref, rolloff)
+# Ship types               (name, f_min (Hz), f_max (Hz), spectral level (dB re 1 uPa^2/Hz @ 1 m, at f_ref), f_ref (Hz), rolloff (dB/decade))
+# PLACEHOLDER values, TODO: add a source for each. Source depth is the ShipClass default (6 m, ASSUMPTION); add depth=... to change it per ship.
 SHIPS: list[ShipClass] = [
     ShipClass(name="Cruise ship",                    f_min=20,  f_max=10000,  spectral_level=162,  f_ref=63,  rolloff=-22),
     ShipClass(name="Container ship",                 f_min=10,  f_max=20000,  spectral_level=168,  f_ref=50,  rolloff=-20),
@@ -81,21 +81,32 @@ SHIPS: list[ShipClass] = [
     ShipClass(name="Fishing vessels",                f_min=50,  f_max=20000,  spectral_level=146,  f_ref=125, rolloff=-18),
     ShipClass(name="Offshore and Research vessels",  f_min=20,  f_max=50000,  spectral_level=158,  f_ref=100, rolloff=-19),]
 
-# Ocean FILL IN RIGHT VALUES
+# Ocean                    (c_axis, scale_depth and propagation are the OceanParams defaults)
 OCEAN = OceanParams(
-    sofar_axis_depth=1300,
-    water_depth=3519,
-    sea_state= 3,
-    shipping_activity= 0.5,
-    transition_range=1000,
+    sofar_axis_depth=1300,     # m, TODO: source
+    water_depth=3519,          # m, TODO: source
+    sea_state= 3,              # ASSUMPTION
+    shipping_activity= 0.5,    # 0..1, ASSUMPTION
+    transition_range=1000,     # m, spherical -> cylindrical, ASSUMPTION
 )
 OCEAN_DEEP = replace(OCEAN, water_depth=5000.0)   # PLACEHOLDER deep-basin depth, source needed
 
-# Scenario settings (what run_scenarios loops over)
+# Scenario settings (what run_scenarios loops over), all ASSUMPTION
 SHIP_DISTANCES = [1_000, 10_000, 50_000, 200_000]   # m
 FREQUENCIES = np.logspace(0, 4.5, 500)              # Hz, 1 Hz .. ~30 kHz
 RANGES = np.logspace(1, 6.5, 2000)                  # m, 10 m .. ~3000 km
 DEPTHS = np.linspace(0, OCEAN.water_depth, 500)     # m, for the sound speed plot
+
+# END OF INPUTS
+# ======================================================================
+
+# Output folders, relative to this file, so the script can be started from anywhere
+ROOT = Path(__file__).resolve().parent.parent
+RUN_DIR = ROOT / "outputs" / RUN_NAME
+FIG_DIR = RUN_DIR / "figures"
+TABLE_DIR = RUN_DIR / "tables"
+FIG_DIR.mkdir(parents=True, exist_ok=True)
+TABLE_DIR.mkdir(parents=True, exist_ok=True)
 
 # ----------------------------------------------------------------------
 # 2. Ocean model
@@ -150,9 +161,11 @@ def thorp_absorption(f):                   # Thorp absorption, dB/km, f in Hz
 
 
 def transmission_loss(r, f, ocean, z_src=None, z_rcv=None):   # single entry point for all losses
-    if ocean.propagation == "sofar":
-        return transmission_loss_sofar(r, f, ocean, z_src, z_rcv)
-    return transmission_loss_homogeneous(r, f, ocean)
+    if ocean.propagation == "uniform":
+        return transmission_loss_homogeneous(r, f, ocean)
+    if ocean.propagation == "sofar":     # PLACEHOLDER: weighting without a source, not a real SOFAR model
+        return transmission_loss_weighted(r, f, ocean, z_src, z_rcv)
+    raise ValueError(f"propagation must be 'uniform' or 'sofar', not {ocean.propagation!r}")
 
 # ----------------------------------------------------------------------
 # 3. Source models
@@ -409,6 +422,8 @@ def run_scenarios(species_list=None, ships=None, distances=None, ocean=None):   
 # 8. Plots
 INK, INK_2, GRID, AXIS = "#191919", "#666666", "#e7e7e7", "#c2c2c2"            # text, secondary text, gridlines, axes
 SHIP_COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2"]   # fixed order: one colour per ship in SHIPS
+SHIP_STYLES = ["-", "-", "-", (0, (4, 3)), "-", "-", "-"]                     # bulk carriers dashed: they coincide with the cruise ship at 20-60 Hz
+LABEL_BOX = dict(boxstyle="square,pad=0.1", facecolor="white", edgecolor="none")   # keeps gridlines out of the text
 DISTANCE_COLORS = ["#0e3d7e", "#1b64be", "#338ced", "#84b9f3"]                # one hue, closer ship = darker
 BAND_COLOR = "#9c9c9c"                                                       # neutral, so call bands don't look like a ship
 
@@ -420,6 +435,12 @@ PLOT_STYLE = {
     "axes.grid": True, "grid.color": GRID, "grid.linewidth": 0.6,
     "xtick.color": INK_2, "ytick.color": INK_2, "legend.frameon": False,
 }
+
+
+def model_label(ocean):     # propagation model, for the plot titles
+    if ocean.propagation == "uniform":
+        return "uniform model, independent of water depth"
+    return f"{ocean.propagation} model (PLACEHOLDER)"
 
 
 def plot_ssp_with_depths(ocean=None, species_list=None, ships=None):     # sound speed, SOFAR axis, whale and ship depths
@@ -447,7 +468,7 @@ def plot_ssp_with_depths(ocean=None, species_list=None, ships=None):     # sound
         ax_full.annotate(f"top {zoom:g} m, enlarged on the right", (0, zoom), xycoords=("axes fraction", "data"),
                          xytext=(4, -4), textcoords="offset points", ha="left", va="top", color=INK_2)
         ax_full.set_ylim(ocean.water_depth, 0)
-        ax_full.set(title="Munk sound speed profile", xlabel="Sound speed (m/s)", ylabel="Depth (m)")
+        ax_full.set(title=f"Munk sound speed profile, water depth {ocean.water_depth:g} m", xlabel="Sound speed (m/s)", ylabel="Depth (m)")
 
         # Right: the top of the column, where the whales call and the ships make noise
         z = np.linspace(0, zoom, 200)
@@ -456,12 +477,12 @@ def plot_ssp_with_depths(ocean=None, species_list=None, ships=None):     # sound
             c = sound_speed_profile(depth, ocean)
             ax_top.plot(c, depth, "o", ms=8, color=INK, mec="white", mew=2, zorder=3)
             ax_top.annotate(f"{depth:g} m: " + ", ".join(names), (c, depth), xytext=(10, 0), textcoords="offset points",
-                            va="center", color=INK)
+                            va="center", color=INK, bbox=LABEL_BOX)
         for depth in ship_depths:
             c = sound_speed_profile(depth, ocean)
             ax_top.plot(c, depth, "v", ms=9, color=INK_2, mec="white", mew=2, zorder=3)
             ax_top.annotate(f"{depth:g} m: ship propeller", (c, depth), xytext=(10, 0), textcoords="offset points",
-                            va="center", color=INK_2)
+                            va="center", color=INK_2, bbox=LABEL_BOX)
         c_top = sound_speed_profile(z, ocean)
         ax_top.set_xlim(c_top.min() - 0.05*np.ptp(c_top), c_top.max() + 1.6*np.ptp(c_top))   # room for the labels on the right
         ax_top.set_ylim(zoom, 0)
@@ -481,13 +502,13 @@ def plot_spectra_overlap(ocean=None, species_list=None, ships=None, r_ship=10_00
     with plt.rc_context(PLOT_STYLE):
         fig, (ax, ax_band) = plt.subplots(2, 1, sharex=True, figsize=(11, 7.5), gridspec_kw=dict(height_ratios=[2.2, 1]))
 
-        for ship, color in zip(ships, SHIP_COLORS):
+        for ship, color, style in zip(ships, SHIP_COLORS, SHIP_STYLES):
             received = ship_source(ship, f) - transmission_loss(r_ship, f, ocean, z_src=ship.depth, z_rcv=listener_depth)
-            ax.plot(f, np.where(np.isfinite(received), received, np.nan), color=color, lw=1.8, label=ship.name)
+            ax.plot(f, np.where(np.isfinite(received), received, np.nan), color=color, ls=style, lw=1.8, label=ship.name)
         ambient = ambient_noise(f, ocean)
         ax.plot(f, ambient, color=INK, lw=2.5, label="Ambient noise (no ship)")
         ax.set_ylim(bottom=np.min(ambient) - 15)                                # ship curves far below the ambient noise don't matter
-        ax.set(title=f"Ship noise received at {r_ship/1000:g} km vs. ambient noise (sea state {ocean.sea_state})",
+        ax.set(title=f"Ship noise received at {r_ship/1000:g} km vs. ambient noise (sea state {ocean.sea_state})\n{model_label(ocean)}",
                xlabel="Frequency (Hz)", ylabel="Spectrum level (dB re 1 µPa²/Hz)")
         ax.tick_params(labelbottom=True)                                        # shared x axis: show the numbers on both panels
         ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1), labelcolor=INK)
@@ -499,14 +520,16 @@ def plot_spectra_overlap(ocean=None, species_list=None, ships=None, r_ship=10_00
         ax_band.set_yticks(y, [sp.nickname for sp in order])
         ax_band.set_ylim(len(order) - 0.5, -0.5)
         ax_band.grid(axis="y", visible=False)
+        ax_band.set_axisbelow(True)                                             # gridlines behind the bars
         ax_band.set(title="Call bands", xscale="log", xlabel="Frequency (Hz)", ylabel="Species", xlim=(f[0], f[-1]))
 
         fig.tight_layout()
     return fig
 
 
-def plot_range_per_species(results=None):    # range with vs. without ship, one panel per ship type
-    results = run_scenarios() if results is None else results
+def plot_range_per_species(results=None, ocean=None):    # range with vs. without ship, one panel per ship type
+    ocean = OCEAN if ocean is None else ocean
+    results = run_scenarios(ocean=ocean) if results is None else results
     nicknames = {sp.name: sp.nickname for sp in SPECIES}
     species = list(dict.fromkeys(results.species))                             # keep table order
     ships = [s for s in dict.fromkeys(results.ship) if s != "none"]
@@ -526,9 +549,11 @@ def plot_range_per_species(results=None):    # range with vs. without ship, one 
             # Hairline from the shortest range with this ship to the range without a ship
             shortest = sub.groupby("species").range_km.min()[species]
             ax.hlines(y, shortest, baseline, color=AXIS, lw=1, zorder=1)
-            for d, color in zip(distances, DISTANCE_COLORS):
+            # Small vertical offset per distance, so equal ranges don't hide each other
+            offsets = np.linspace(-0.27, 0.27, len(distances))
+            for d, color, dy in zip(distances, DISTANCE_COLORS, offsets):
                 r = sub[sub.ship_distance_km == d].set_index("species").range_km[species]
-                ax.scatter(r, y, s=36, color=color, edgecolors="white", linewidths=1.5, zorder=3, label=f"Ship at {d:g} km")
+                ax.scatter(r, y + dy, s=36, color=color, edgecolors="white", linewidths=1.5, zorder=3, label=f"Ship at {d:g} km")
             ax.scatter(baseline, y, s=70, facecolors="none", edgecolors=INK, linewidths=1.5, zorder=4, label="No ship")
             ax.axvline(grid_end, color=INK_2, ls=":", lw=1, zorder=0)
             ax.set_title(ship)
@@ -546,20 +571,106 @@ def plot_range_per_species(results=None):    # range with vs. without ship, one 
             a.set(xlabel="Communication range (km)", ylabel="Species")
 
         handles, labels = ax.get_legend_handles_labels()
-        fig.suptitle("Communication range with and without a ship", x=0.01, ha="left", fontweight="bold", color=INK, fontsize=11)
+        fig.suptitle(f"Communication range with and without a ship ({model_label(ocean)})", x=0.01, ha="left", fontweight="bold", color=INK, fontsize=11)
         fig.legend(handles[::-1], labels[::-1], loc="upper left", bbox_to_anchor=(0.01, 0.955), ncol=len(handles), labelcolor=INK)
         fig.text(0.01, 0.005, f"Dotted line: end of the range grid ({grid_end:,.0f} km). A range there is a lower limit.",
                  color=INK_2, ha="left", va="bottom")
         fig.tight_layout(rect=(0, 0.03, 1, 0.92))
     return fig
 
+
+def plot_tl_vs_range(ocean=None, frequencies=(25, 100, 400), depth=30.0):    # uniform-model TL vs range, source and receiver at 'depth' (m)
+    ocean = replace(OCEAN if ocean is None else ocean, propagation="uniform")
+    r = np.logspace(1, 6, 500)                                                 # m, 10 m .. 1000 km
+
+    with plt.rc_context(PLOT_STYLE):
+        fig, ax = plt.subplots(figsize=(8, 5))
+        # The curves coincide at short range: thin lines on top of thick ones keep all of them visible
+        for f, color, lw in zip(frequencies, SHIP_COLORS, np.linspace(6, 1.2, len(frequencies))):
+            ax.plot(r/1000, transmission_loss(r, f, ocean, z_src=depth, z_rcv=depth), color=color, lw=lw, label=f"{f:g} Hz")
+        ax.axvline(ocean.transition_range/1000, color=INK_2, ls=":", lw=1.2)
+        ax.annotate(f"r0 = {ocean.transition_range/1000:g} km", (ocean.transition_range/1000, 0.03), xycoords=("data", "axes fraction"),
+                    xytext=(5, 0), textcoords="offset points", color=INK_2)
+        ax.set(xscale="log", xlim=(r[0]/1000, r[-1]/1000), xlabel="Range (km)", ylabel="Transmission loss (dB re 1 m)",
+               title=f"Transmission loss, source and receiver at {depth:g} m\n{model_label(ocean)}")
+        ax.invert_yaxis()                                                      # more loss = lower, as usual for TL plots
+        ax.legend(loc="upper right", labelcolor=INK, frameon=True, facecolor="white", edgecolor="none", framealpha=1)
+        fig.tight_layout()
+    return fig
+
+
+def save_figure(fig, name):                  # PNG and PDF into FIG_DIR
+    fig.savefig(FIG_DIR / f"{name}.png", dpi=200)
+    fig.savefig(FIG_DIR / f"{name}.pdf")
+
+
+# ----------------------------------------------------------------------
+# 9. Run log and checks
+def check_lines(results, ocean):             # key numbers of one scenario table, to compare with CLAUDE.md
+    lines = [f"CHECK (water depth {ocean.water_depth:g} m, propagation {ocean.propagation})", "Uniform TL at 25 Hz:"]
+    for r in (100, 1_000, 10_000, 100_000):
+        lines.append(f"  {r/1000:>5g} km: {transmission_loss_homogeneous(r, 25.0, ocean):6.2f} dB")
+
+    lines.append("No ship:")
+    nicknames = {sp.name: sp.nickname for sp in SPECIES}
+    for row in results[results.ship == "none"].itertuples():
+        lines.append(f"  {nicknames.get(row.species, row.species):<27} noise_db {row.noise_db:6.2f}   range_km {row.range_km:8.2f}")
+
+    lines.append("Blue whale, container ship at 1 km:")
+    case = results[(results.species == "Balaenoptera musculus") & (results.ship == "Container ship") & (results.ship_distance_km == 1)]
+    for row in case.itertuples():
+        lines.append(f"  noise_db {row.noise_db:.2f}   range_km {row.range_km:.2f}   reduction {row.reduction_pct:.2f} %")
+    if case.empty:
+        lines.append("  not in the scenario table")
+
+    # ship_distance_km is empty on purpose for ship = "none", so those cells are not counted
+    nan_count = int(results.drop(columns="ship_distance_km").isna().sum().sum()
+                    + results.loc[results.ship != "none", "ship_distance_km"].isna().sum())
+    lines += ["Scenario table:",
+              f"  rows {len(results)}, NaN {nan_count} (other than ship_distance_km for 'none'), "
+              f"zero ranges {int((results.range_km == 0).sum())}, lower-limit rows {int(results.range_is_lower_limit.sum())}"]
+    return lines
+
+
+def settings_lines(oceans):
+    lines = ["SETTINGS", f"RUN_NAME: {RUN_NAME}", "Detection thresholds (SNR, dB): "
+             + ", ".join(f"{sp.nickname} {sp.detection_threshold:g}" for sp in SPECIES),
+             "Ship distances (km): " + ", ".join(f"{d/1000:g}" for d in SHIP_DISTANCES)]
+    for ocean in oceans:
+        lines.append(f"Ocean: water depth {ocean.water_depth:g} m, propagation {ocean.propagation}, "
+                     f"sea state {ocean.sea_state}, shipping activity {ocean.shipping_activity:g}")
+    return lines
+
+
 # ----------------------------------------------------------------------
 # Main
+def main():
+    start = time.perf_counter()
+    oceans = [OCEAN, OCEAN_DEEP]
+
+    # One table with both water depths
+    tables = [run_scenarios(ocean=ocean) for ocean in oceans]
+    for ocean, table in zip(oceans, tables):
+        table.insert(0, "water_depth_m", ocean.water_depth)
+    pd.concat(tables, ignore_index=True).to_csv(TABLE_DIR / "results.csv", index=False)
+
+    # Only the sound speed plot depends on the water depth, so the other figures are made once
+    for ocean in oceans:
+        save_figure(plot_ssp_with_depths(ocean), f"ssp_{ocean.water_depth:g}m")
+    save_figure(plot_spectra_overlap(OCEAN), "spectra_overlap")
+    save_figure(plot_range_per_species(tables[0], OCEAN), "range_per_species")
+    save_figure(plot_tl_vs_range(OCEAN), "tl_vs_range")
+
+    checks = check_lines(tables[0], OCEAN)
+    run_time = f"Run time: {time.perf_counter() - start:.1f} s"
+    log = settings_lines(oceans) + [run_time, ""] + checks
+    (RUN_DIR / "run_log.txt").write_text("\n".join(log) + "\n", encoding="utf-8")
+    print("\n".join(checks + ["", run_time, f"Output: {RUN_DIR}"]))
+
+    if SHOW:
+        plt.show()
+    plt.close("all")
+
+
 if __name__ == "__main__":
-    results = run_scenarios()
-    print(results)
-    results.to_csv(TABLE_DIR / "results.csv", index=False)
-    plot_ssp_with_depths()
-    plot_spectra_overlap()
-    plot_range_per_species(results)
-    plt.show()
+    main()
