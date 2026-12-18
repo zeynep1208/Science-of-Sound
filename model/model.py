@@ -1,18 +1,23 @@
 """
-Ship noise vs. whale communication in the North Atlantic -- model layout
+Ship noise vs. whale communication in the North Atlantic
 
 Assumptions:
-- Range-independent ocean, single sound speed profile
-- TL = spherical -> cylindrical spreading + Thorp absorption
-- Ship = point source at the surface, whale at its own depth
-- No bathymetry, no multipath/ray tracing
+- Range-independent ocean: flat seabed and one sound speed profile, Munk's c(z)
+- Transmission loss from the depth-dependent wave equation, solved with normal modes (SOFAR model, section 4.2),
+  with Thorp absorption in the water and a fluid sediment below it
+- Ship = point source at propeller depth; calling and listening whale both at the calling depth of the species
+- Interference between modes is averaged out (incoherent mode sum), no ray tracing
+- The old uniform model (spherical -> cylindrical spreading + Thorp) can still be selected with propagation = "uniform"
 """
 from __future__ import annotations
 from dataclasses import dataclass, replace
 from pathlib import Path
 import textwrap
 import time
+from functools import lru_cache
 from scipy.integrate import solve_ivp
+from scipy.interpolate import RegularGridInterpolator
+from scipy.linalg import eigh_tridiagonal
 
 import numpy as np
 import matplotlib.pyplot as plt
@@ -45,7 +50,7 @@ class ShipClass:
     depth: float = 6.0       # m, depth of the ship's noise source (propeller)
 
 
-@dataclass
+@dataclass(frozen=True)
 class OceanParams:
     sofar_axis_depth: float = 1000.0   # m
     water_depth: float = 4000.0        # m
@@ -54,7 +59,10 @@ class OceanParams:
     transition_range: float = 1000.0   # m, spherical -> cylindrical
     c_axis: float = 1500.0             # m/s, sound of speed at SOFAR axis (Munk)
     scale_depth: float = 1300.0        # m, Munk scale depth B (NOT the axis depth)
-    propagation: str = "uniform"       # "uniform" or "sofar"
+    propagation: str = "sofar"         # "sofar" (normal modes, c(z)) or "uniform" (spreading + Thorp, comparison)
+    bottom_sound_speed: float = 1600.0 # m/s, sediment below the water
+    bottom_density: float = 1.7        # relative to water
+    bottom_attenuation: float = 1.0    # dB per wavelength in the sediment
 
 
 # ======================================================================
@@ -89,15 +97,27 @@ OCEAN = OceanParams(
     water_depth=3519,          # m, TODO: source
     sea_state= 3,              # ASSUMPTION
     shipping_activity= 0.5,    # 0..1, ASSUMPTION
-    transition_range=1000,     # m, spherical -> cylindrical, ASSUMPTION
+    transition_range=1000,     # m, spherical -> cylindrical, ASSUMPTION (uniform model only)
+    propagation="sofar",       # main model: normal modes with the Munk c(z)
+    bottom_sound_speed=1600,   # m/s, ASSUMPTION: silt, about 1.05 x water sound speed (typical value; check against a source)
+    bottom_density=1.7,        # relative to water, ASSUMPTION: silt
+    bottom_attenuation=1.0,    # dB per wavelength, ASSUMPTION: silt
 )
-OCEAN_DEEP = replace(OCEAN, water_depth=5000.0)   # PLACEHOLDER deep-basin depth, source needed
+OCEAN_UNIFORM = replace(OCEAN, propagation="uniform")   # old model (independent of depth), not used by main()
+
+# Wave model (normal modes) numerics, ASSUMPTION
+WAVE_MAX_FREQ = 500.0             # Hz; above this the geometric part keeps its 500 Hz value and only Thorp absorption grows
+WAVE_MIN_FREQ = 10.0              # Hz; below this the 10 Hz value is used
+WAVE_FREQS_PER_OCTAVE = 6         # frequencies at which modes are computed; TL is interpolated in between
+WAVE_POINTS_PER_WAVELENGTH = 10   # depth grid step = (1500 m/s / f) / this
+WAVE_SEDIMENT_WAVELENGTHS = 10    # thickness of the sediment layer in the model, in sediment wavelengths
 
 # Scenario settings (what run_scenarios loops over), all ASSUMPTION
 SHIP_DISTANCES = [1_000, 10_000, 50_000, 200_000]   # m
 FREQUENCIES = np.logspace(0, 4.5, 500)              # Hz, 1 Hz .. ~30 kHz
 RANGES = np.logspace(1, 6.5, 2000)                  # m, 10 m .. ~3000 km
-DEPTHS = np.linspace(0, OCEAN.water_depth, 500)     # m, for the sound speed plot
+SPECTRA_LISTENER_DEPTH = 30.0                       # m, listening whale in spectra_overlap
+HEATMAP_DISTANCES = [1_000, 10_000]                 # m, ship distances in reduction_heatmap
 
 # Ship distance sweep and example figure
 SWEEP_DISTANCES = np.geomspace(1_000, 3_000_000, 60)   # m, ship-to-whale distance, ASSUMPTION
@@ -108,9 +128,17 @@ EXAMPLE_SPECIES = ["Blue whale", "North Atlantic Right Whale"]      # ASSUMPTION
 # Sensitivity of the no-ship range: one parameter is varied, the others keep their value above. All ASSUMPTION
 SENS_DT = [0, 5, 10]                         # dB, detection threshold (SNR), same for all species
 SENS_SEA_STATE = [0, 1, 2, 3, 4, 5, 6]
-SENS_R0 = [100, 1_000, 10_000]               # m, spherical -> cylindrical
+SENS_BOTTOM_ATT = [0.2, 0.5, 1.0]            # dB per wavelength, sediment attenuation
+SENS_BOTTOM_FMAX = 100                       # Hz, vary the sediment attenuation only for species with f_max up to this (new modes are needed, slow at high f)
 
-# Helmholtz solver check (validation of the uniform model, adds about 1 to 3 minutes to a run)
+# Depth effect figure (one low-frequency species, so it stays fast), all ASSUMPTION
+DEPTH_EFFECT_SPECIES = "Blue whale"                             # a nickname from SPECIES
+DEPTH_EFFECT_LISTENERS = [30, 100, 200, 300, 500]               # m, listener depth
+DEPTH_EFFECT_WATER = [3000, 3500, 4000, 4500, 5000, 5500]       # m, water depth
+DEPTH_EFFECT_TL_FREQ = 25.0                                     # Hz
+DEPTH_EFFECT_TL_RANGE = 500_000                                 # m
+
+# Helmholtz solver check (validation of the old uniform model, adds about 1 to 3 minutes to a run)
 RUN_SOLVER_CHECK = False       # True: run it and redraw solver_vs_uniform
 SOLVER_CHECK_FREQS = [25.0]    # Hz, ASSUMPTION (inside the blue and fin whale call bands); the figure shows the first one
 SOLVER_MAX_FREQ = 200.0        # Hz, ASSUMPTION: the solver is too slow above this
@@ -140,16 +168,6 @@ def sound_speed_profile(z, ocean):   # Munk's c(z), m/s
     # c(z) = c0 + g*z
     # c0 is c at z=0 (depends on water temperature)
     # g is the gradient, dc/dz
-
-
-def sofar_axis_depth(latitude, z_ref=1200, lat_ref=30, slope=30, lat_max=65):     # depth of minimum sound speed
-    # Linear approximation, only meant for the North Atlantic between lat_ref and lat_max (degrees N)
-    # z_ref:  axis depth at lat_ref [m]  (~1200 m in the subtropical North Atlantic)
-    # slope:  how many meters the axis gets shallower per degree latitude [m/deg]
-    lat = np.clip(np.abs(latitude), lat_ref, lat_max)    # outside the range the linear approximation is not valid
-    depth_value = z_ref - slope * (lat - lat_ref)
-
-    return depth_value
 
 # ----------------------------------------------------------------------
 # Helpers (levels in dB)
@@ -181,8 +199,8 @@ def thorp_absorption(f):                   # Thorp absorption, dB/km, f in Hz
 def transmission_loss(r, f, ocean, z_src=None, z_rcv=None):   # single entry point for all losses
     if ocean.propagation == "uniform":
         return transmission_loss_homogeneous(r, f, ocean)
-    if ocean.propagation == "sofar":     # PLACEHOLDER: weighting without a source, not a real SOFAR model
-        return transmission_loss_weighted(r, f, ocean, z_src, z_rcv)
+    if ocean.propagation == "sofar":
+        return transmission_loss_sofar(r, f, ocean, z_src, z_rcv)
     raise ValueError(f"propagation must be 'uniform' or 'sofar', not {ocean.propagation!r}")
 
 # ----------------------------------------------------------------------
@@ -208,29 +226,17 @@ def ship_source(ship, f):                   # spectrum level per Hz, -inf outsid
 # ----------------------------------------------------------------------
 # 4. Propagation
 #
-# Why the homogeneous model isn't enough (tutor feedback)
-# --------------------------------------------------------
 # Constant c  ->  Helmholtz equation   p'' + k^2 p = 0,  k = w/c  (one number)
 #                 -> only geometric spreading (spherical, then cylindrical by a guess at r0) + absorption.
-# c depends on depth -> k(z) = w / c(z)   ->   laplacian(p) + (w / c(z))^2 p = 0
-#                 -> sound bends towards low c (Snell's law) and gets TRAPPED around the SOFAR axis.
-#                 Trapped sound spreads only horizontally (cylindrical, 1/sqrt(r) amplitude, 10*log10(r))
-#                 starting close to the source, so it travels much further than 20*log10(r) predicts.
+#                 This is the uniform model below; section 4.1 checks it with a numerical solution.
+# c depends on depth -> k(z) = w/c(z)   ->   laplacian(p) + (w/c(z))^2 p = 0
+#                 -> sound bends towards low c (Snell's law) and can be trapped around the SOFAR axis.
+#                 This is the SOFAR model in section 4.2, the one main() uses.
 #
-# Check geometry first
-# ------------------------
-# Whales in the species table call at 20-50 m. With the axis at 1000 m, such a source is NOT in the channel.
-# The channel only helps when the axis is shallow (high latitude: sofar_axis_depth(60) = 300 m,
-# sofar_axis_depth(65) = 150 m) or when the whale dives to the axis. So the latitude and the
-# calling depth are part of the model, and the result can depend strongly on them.
-#
-# What has to change in the rest of the code then?
-# ------------------------------------------
-# - transmission_loss(r, f, ocean)  ->  transmission_loss(r, f, ocean, z_src, z_rcv)   (depths in m)
-# - received_level(...):   call:        z_src = species.calling_depth, z_rcv = species.calling_depth (listener at same depth)
-# - noise_with_ship(...):  ship noise:  z_src = ship depth (~5-10 m, add as ShipClass/OceanParams attribute),
-#                                       z_rcv = species.calling_depth
-# - keep the broadcast rule: r shape (n, 1), f shape (1, m)  ->  result shape (n, m)
+# Geometry: the axis is at 1300 m, the whales call at 10-30 m and the ships are at 6 m, so every source and
+# receiver is far above the axis. Their sound is carried by the steeper modes, which also touch the seabed in
+# 3519 m of water. Depths therefore matter: transmission_loss(r, f, ocean, z_src, z_rcv), all in m.
+# r of shape (n, 1) and f of shape (1, m) give a result of shape (n, m).
 
 def transmission_loss_homogeneous(r, f, ocean):  # spreading + Thorp absorption
     # Spreading
@@ -246,35 +252,6 @@ def transmission_loss_homogeneous(r, f, ocean):  # spreading + Thorp absorption
     total_loss = geometrical_loss + (r/1000 * alpha)                                   # spreading + Thorp's absorption
 
     return total_loss
-
-def transmission_loss_weighted(r, f, ocean, z_src, z_rcv):  # transmission loss for sofar channel - c(z) dependency
-    # Maybe change to Francois-Garrison? 
-    r = np.array(r, dtype=float)
-    f = np.array(f, dtype=float)
-
-    z_axis = ocean.sofar_axis_depth   # PLACEHOLDER: the weighting below has no source; replace with a ray tracer
-    src_range = abs(z_src-z_axis)
-    rcv_range = abs(z_rcv-z_axis)
-
-    # IF we want to do it with c(z) instead of depth: 
-    # c_src = sound_speed_profile(z_src, ocean)  
-    # c_rcv = sound_speed_profile(z_rcv, ocean)
-    # c_axis = sound_speed_profile(z_axis, ocean)
-    # src_range = abs(c_src-c_axis)
-    # rcv_range = abs(c_rcv-c_axis)
-
-    r_not = ocean.transition_range
-    spherical_hom = 20*np.log10(r)
-    cylindrical_hom = np.where(r <= r_not, spherical_hom, 20*np.log10(r_not) + 10*np.log10(r/r_not))
-    weight_src = 1 / (1 + (src_range / ocean.scale_depth)**2)
-    weight_rcv = 1 / (1 + (rcv_range / ocean.scale_depth)**2)
-    mean_weight = (weight_src + weight_rcv)/2
-
-    alpha = thorp_absorption(f)
-    transmission = (mean_weight * cylindrical_hom + (1 - mean_weight) * spherical_hom) + (r/1000 * alpha)
-
-    return transmission
-
 
 # ----------------------------------------------------------------------
 # 4.1 Helmholtz equation 
@@ -373,6 +350,145 @@ def solver_vs_uniform_check(ocean, depths=(30.0, 1300.0), r_final=100_000.0):   
     return checks
 
 # ----------------------------------------------------------------------
+# 4.2 SOFAR model: normal modes of the depth-dependent wave equation
+#
+# Helmholtz equation with c = c(z), point source at depth z_s, cylindrical coordinates:
+#     (1/r) d/dr(r dp/dr) + rho d/dz((1/rho) dp/dz) + (w/c(z))^2 p = -delta(r) delta(z - z_s) / (2 pi r)
+# Separation p(r, z) = sum_n phi_n(z) R_n(r) gives
+#   depth:  rho d/dz((1/rho) dphi_n/dz) + ((w/c(z))^2 - k_n^2) phi_n = 0      (eigenproblem: k_n, phi_n)
+#   range:  R_n'' + (1/r) R_n' + k_n^2 R_n = 0                                (= ode_couple with m = 1, k = k_n)
+# Boundaries: p = 0 at the sea surface; water over a fluid sediment (BOTTOM_*), with a pressure-release
+# false bottom WAVE_SEDIMENT_WAVELENGTHS sediment wavelengths below the seabed. Only modes with phase speed
+# w/k_n below the sediment sound speed are kept (trapped modes; steeper sound leaks into the seabed).
+# Frequency enters through w = 2 pi f, so k_n, phi_n and the number of modes all depend on frequency.
+#
+# Loss: incoherent mode sum (interference between modes averaged out, suited to band levels):
+#     TL = -10 log10( (2 pi / r) * sum_n phi_n(z_s)^2 phi_n(z_r)^2 exp(-2 Im(k_n) r) / Re(k_n) )      [dB re 1 m]
+# Im(k_n) = attenuation by perturbation: (1/k_n) * integral of (w/c) alpha(z) phi_n^2 / rho dz,
+#     alpha = Thorp absorption in the water, BOTTOM_ATTENUATION in the sediment (Np/m).
+# Near the source the incoherent mode sum is not valid (the sound has not spread over depth yet), so the
+# image solution (direct path + surface reflection, Lloyd's mirror) is used where it gives less loss.
+
+def mode_ocean(ocean):                       # only the fields the modes depend on, so other changes (sea state, ...) reuse the modes
+    return OceanParams(sofar_axis_depth=ocean.sofar_axis_depth, water_depth=ocean.water_depth, c_axis=ocean.c_axis,
+                       scale_depth=ocean.scale_depth, bottom_sound_speed=ocean.bottom_sound_speed,
+                       bottom_density=ocean.bottom_density, bottom_attenuation=ocean.bottom_attenuation)
+
+
+def ocean_sound_speed(z, ocean):             # c(z) in the water, c_bottom below the seabed
+    z = np.asarray(z, dtype=float)
+    return np.where(z < ocean.water_depth, sound_speed_profile(np.minimum(z, ocean.water_depth), ocean), ocean.bottom_sound_speed)
+
+
+def wave_frequencies():                      # frequencies at which the modes are computed, Hz
+    n = int(round(np.log2(WAVE_MAX_FREQ/WAVE_MIN_FREQ)*WAVE_FREQS_PER_OCTAVE)) + 1
+    return np.geomspace(WAVE_MIN_FREQ, WAVE_MAX_FREQ, n)
+
+
+def mode_depths(ocean, *extra):              # depths (m) at which mode shapes are stored: every source and receiver of a run
+    depths = {s.depth for s in SHIPS} | {sp.calling_depth for sp in SPECIES} | {ocean.sofar_axis_depth, 25.0} | set(extra)
+    return tuple(sorted(float(d) for d in depths))
+
+
+@lru_cache(maxsize=None)
+def normal_modes(f, ocean, depths):
+    """Trapped modes at frequency f (Hz). Returns k_n (complex, rad/m) and phi_n at 'depths' (shape len(depths) x n_modes),
+    normalised so that the integral of phi_n^2 / rho over depth is 1 (rho = 1 in water)."""
+    return solve_modes(f, ocean, depths)
+
+
+def solve_modes(f, ocean, depths):           # the eigenproblem itself (called by normal_modes)
+    w = 2*np.pi*f
+    dz = (1500.0/f)/WAVE_POINTS_PER_WAVELENGTH
+    n_water = int(np.ceil(ocean.water_depth/dz))
+    dz = ocean.water_depth/n_water                                           # seabed exactly on a grid point
+    n_sed = int(np.ceil(WAVE_SEDIMENT_WAVELENGTHS*ocean.bottom_sound_speed/f/dz))
+    z = np.arange(1, n_water + n_sed + 1)*dz                                 # p = 0 at z = 0 and at z = (N+1) dz
+    z_half = (np.arange(z.size + 1) + 0.5)*dz                                # between grid points
+    inv_rho = np.where(z_half < ocean.water_depth, 1.0, 1/ocean.bottom_density)
+    above, below = inv_rho[:-1], inv_rho[1:]
+    K2_above = (w/ocean_sound_speed(z - dz/2, ocean))**2
+    K2_below = (w/ocean_sound_speed(z + dz/2, ocean))**2
+
+    # Finite differences: A phi = k^2 B phi, made symmetric with psi = sqrt(B) phi -> one tridiagonal eigenproblem
+    b = (above + below)/2
+    diag = (-(above + below)/dz**2 + (above*K2_above + below*K2_below)/2)/b
+    off = (inv_rho[1:-1]/dz**2)/np.sqrt(b[:-1]*b[1:])
+    k2_cut = (w/ocean.bottom_sound_speed)**2                                 # trapped: phase speed < bottom sound speed
+    k2, psi = eigh_tridiagonal(diag, off, select="v", select_range=(k2_cut, 1.0001*max(K2_above.max(), K2_below.max())), lapack_driver="stemr")
+    phi = psi/np.sqrt(b)[:, None]/np.sqrt(dz)
+    k_real = np.sqrt(k2)
+
+    # Attenuation (perturbation theory), alpha in Np/m
+    alpha = np.where(z < ocean.water_depth, thorp_absorption(f)/8686.0, ocean.bottom_attenuation*f/(8.686*ocean.bottom_sound_speed))
+    k_im = ((b*(w/ocean_sound_speed(z, ocean))*alpha*dz) @ phi**2)/k_real
+
+    z0, phi0 = np.concatenate([[0.0], z]), np.vstack([np.zeros(phi.shape[1]), phi])   # phi = 0 at the surface
+    phi_at = np.array([[np.interp(d, z0, phi0[:, n]) for n in range(phi.shape[1])] for d in depths]).reshape(len(depths), -1)
+    return k_real + 1j*k_im, phi_at
+
+
+@lru_cache(maxsize=None)
+def sofar_tl_row(f, z_src, z_rcv, ocean):    # incoherent mode-sum TL (dB) at one mode frequency, on the RANGES grid
+    ocean = mode_ocean(ocean)
+    depths = mode_depths(ocean, z_src, z_rcv)
+    k, phi = normal_modes(f, ocean, depths)
+    s, rcv = phi[depths.index(float(z_src))], phi[depths.index(float(z_rcv))]
+    weight = (s**2*rcv**2/k.real)[None, :]*np.exp(-2*k.imag[None, :]*RANGES[:, None])
+    return -10*np.log10(2*np.pi/RANGES*weight.sum(axis=1) + 1e-300)
+
+
+def image_tl(r, f, z_src, z_rcv, ocean):     # direct path + surface reflection (Lloyd's mirror) + Thorp, dB
+    k = 2*np.pi*f/sound_speed_profile(z_src, ocean)
+    r1 = np.sqrt(r**2 + (z_src - z_rcv)**2)
+    r2 = np.sqrt(r**2 + (z_src + z_rcv)**2)
+    with np.errstate(divide="ignore"):
+        return -20*np.log10(np.abs(np.exp(1j*k*r1)/r1 - np.exp(1j*k*r2)/r2)) + r/1000*thorp_absorption(f)
+
+
+def transmission_loss_sofar(r, f, ocean, z_src, z_rcv):   # SOFAR model: normal modes with c(z); r in m, f in Hz, depths in m
+    if z_src is None or z_rcv is None:
+        raise ValueError("the SOFAR model needs a source and a receiver depth")
+    r, f = np.broadcast_arrays(np.asarray(r, dtype=float), np.asarray(f, dtype=float))
+    grid = wave_frequencies()
+    f_mode = np.clip(f, grid[0], grid[-1])
+    # Only the mode frequencies that bracket the requested ones are computed
+    lo = max(np.searchsorted(grid, f_mode.min(), side="right") - 1, 0)
+    hi = min(np.searchsorted(grid, f_mode.max(), side="left"), grid.size - 1)
+    sub = grid[lo:hi + 1]
+    table = np.array([sofar_tl_row(fg, float(z_src), float(z_rcv), ocean) for fg in sub])
+    log_r = np.log10(np.clip(r, RANGES[0], RANGES[-1]))
+    if sub.size == 1:
+        tl_modes = np.interp(log_r, np.log10(RANGES), table[0])
+    else:
+        interp = RegularGridInterpolator((np.log10(sub), np.log10(RANGES)), table)
+        tl_modes = interp(np.stack([np.log10(f_mode), log_r], axis=-1).reshape(-1, 2)).reshape(r.shape)
+    tl_modes = tl_modes + (thorp_absorption(f) - thorp_absorption(f_mode))*r/1000   # outside the mode frequencies: only absorption changes
+
+    return np.minimum(tl_modes, image_tl(r, f, z_src, z_rcv, ocean))           # near the source the image solution gives less loss
+
+
+def tl_field(r, z, f, ocean, z_src):         # SOFAR model TL (dB) on a depth x range grid, shape (len(z), len(r)); modes solved once, at f itself
+    k, phi = normal_modes(f, mode_ocean(ocean), (float(z_src),) + tuple(float(d) for d in z))
+    travel = (phi[0]**2/k.real)[None, :]*np.exp(-2*k.imag[None, :]*r[:, None])      # ranges x modes
+    tl_modes = -10*np.log10(2*np.pi/r[None, :]*(phi[1:]**2 @ travel.T) + 1e-300)
+    return np.minimum(tl_modes, image_tl(r[None, :], f, z_src, z[:, None], ocean))
+
+
+def check_sofar_model(ocean, f=25.0):        # numbers that show the mode solver is right, see CLAUDE.md
+    w = 2*np.pi*f
+    k, _ = normal_modes(f, mode_ocean(ocean), mode_depths(ocean))
+    c_limit = min(sound_speed_profile(0.0, ocean), sound_speed_profile(ocean.water_depth, ocean))
+    n_refracted = int(np.sum(w/k.real < c_limit))                             # modes that touch neither surface nor seabed
+    z = np.linspace(0, ocean.water_depth, 200_001)
+    wkb = integrate(np.sqrt(np.clip((w/sound_speed_profile(z, ocean))**2 - (w/c_limit)**2, 0, None)), z)/np.pi
+    axis = ocean.sofar_axis_depth
+    tl = lambda r, zs, zr: float(transmission_loss_sofar(r, f, ocean, zs, zr))
+    return dict(f=f, n_modes=int(k.size), n_refracted=n_refracted, wkb=wkb, c_limit=c_limit,
+                axis_100km=tl(100_000, axis, axis), axis_slope=tl(1_000_000, axis, axis) - tl(100_000, axis, axis),
+                whale=[tl(r, 30.0, 30.0) for r in (1_000, 10_000, 100_000)])
+
+# ----------------------------------------------------------------------
 # 5. Ambient noise
 SEA_STATE_TO_WIND = {0: 0.5, 1: 2.0, 2: 4.0, 3: 6.0, 4: 8.5, 5: 11.0, 6: 14.0}   # m/s, approximate (sea state 0..6)
 
@@ -413,10 +529,12 @@ def noise_level_in_band(species, ocean, ship=None, r_ship=None):   # noise in th
     return band_level(noise_with_ship(f, ship, r_ship, ocean, listener_depth=species.calling_depth), f)
 
 
-def received_level(species, r, ocean):      # call level at distance r, dB re 1 uPa (band-integrated)
+def received_level(species, r, ocean, z_rcv=None):      # call level at distance r, dB re 1 uPa (band-integrated)
+    # z_rcv: depth of the listening whale (m), by default the calling depth
+    z_rcv = species.calling_depth if z_rcv is None else z_rcv
     f, spectrum = whale_source(species)
     r = np.atleast_1d(np.asarray(r, dtype=float))
-    tl = transmission_loss(r[:, None], f[None, :], ocean, z_src=species.calling_depth, z_rcv=species.calling_depth)
+    tl = transmission_loss(r[:, None], f[None, :], ocean, z_src=species.calling_depth, z_rcv=z_rcv)
 
     return band_level(spectrum[None, :] - tl, f, axis=-1)
 
@@ -514,7 +632,8 @@ def run_sensitivity(ocean=None):             # no-ship range for variations of o
     ocean = OCEAN if ocean is None else ocean
     variants = ([("detection_threshold_db", v, [replace(sp, detection_threshold=v) for sp in SPECIES], ocean) for v in SENS_DT]
                 + [("sea_state", v, SPECIES, replace(ocean, sea_state=v)) for v in SENS_SEA_STATE]
-                + [("transition_range_m", v, SPECIES, replace(ocean, transition_range=v)) for v in SENS_R0])
+                + [("bottom_attenuation_db_per_wavelength", v, [sp for sp in SPECIES if sp.f_max <= SENS_BOTTOM_FMAX],
+                    replace(ocean, bottom_attenuation=v)) for v in SENS_BOTTOM_ATT])
 
     rows = []
     for parameter, value, species_list, oc in variants:
@@ -525,6 +644,23 @@ def run_sensitivity(ocean=None):             # no-ship range for variations of o
                              range_is_lower_limit=r >= RANGES[-1]))
 
     return pd.DataFrame(rows)
+
+
+def run_depth_effect(ocean=None):            # DEPTH_EFFECT_SPECIES without a ship -> two DataFrames: vs listener depth, vs water depth
+    ocean = OCEAN if ocean is None else ocean
+    sp = next(s for s in SPECIES if s.nickname == DEPTH_EFFECT_SPECIES)
+    noise = noise_level_in_band(sp, ocean)                                     # the ambient noise model does not depend on depth
+
+    def clean_range_km(oc, z_rcv):
+        return range_from_snr(received_level(sp, RANGES, oc, z_rcv) - noise, sp.detection_threshold)/1000
+
+    listener = pd.DataFrame([dict(listener_depth_m=z, range_km=clean_range_km(ocean, z)) for z in DEPTH_EFFECT_LISTENERS])
+    rows = []
+    for depth in DEPTH_EFFECT_WATER:
+        oc = replace(ocean, water_depth=float(depth))
+        tl = transmission_loss(DEPTH_EFFECT_TL_RANGE, DEPTH_EFFECT_TL_FREQ, oc, z_src=sp.calling_depth, z_rcv=sp.calling_depth)
+        rows.append(dict(water_depth_m=depth, tl_db=float(tl), range_km=clean_range_km(oc, sp.calling_depth)))
+    return listener, pd.DataFrame(rows)
 
 # ----------------------------------------------------------------------
 # 8. Plots
@@ -550,7 +686,7 @@ PLOT_STYLE = {
 def model_label(ocean):     # propagation model, for the plot titles
     if ocean.propagation == "uniform":
         return "uniform model, independent of water depth"
-    return f"{ocean.propagation} model (PLACEHOLDER)"
+    return f"SOFAR model (normal modes), water depth {ocean.water_depth:g} m"
 
 
 def plot_ssp_with_depths(ocean=None, species_list=None, ships=None):     # sound speed, SOFAR axis, whale and ship depths
@@ -602,7 +738,7 @@ def plot_ssp_with_depths(ocean=None, species_list=None, ships=None):     # sound
     return fig
 
 
-def plot_spectra_overlap(ocean=None, species_list=None, ships=None, r_ship=10_000, listener_depth=25.0):   # call bands vs ship vs ambient (log f)
+def plot_spectra_overlap(ocean=None, species_list=None, ships=None, r_ship=10_000, listener_depth=SPECTRA_LISTENER_DEPTH):   # call bands vs ship vs ambient (log f)
     # Ship spectra are drawn as RECEIVED at r_ship (m), so they can be compared with the ambient noise at the whale
     ocean = OCEAN if ocean is None else ocean
     species_list = SPECIES if species_list is None else species_list
@@ -618,7 +754,7 @@ def plot_spectra_overlap(ocean=None, species_list=None, ships=None, r_ship=10_00
         ambient = ambient_noise(f, ocean)
         ax.plot(f, ambient, color=INK, lw=2.5, label="Ambient noise (no ship)")
         ax.set_ylim(bottom=np.min(ambient) - 15)                                # ship curves far below the ambient noise don't matter
-        ax.set(title=f"Ship noise received at {r_ship/1000:g} km vs. ambient noise (sea state {ocean.sea_state})\n{model_label(ocean)}",
+        ax.set(title=f"Ship noise received at {r_ship/1000:g} km and {listener_depth:g} m depth vs. ambient noise (sea state {ocean.sea_state})\n{model_label(ocean)}",
                xlabel="Frequency (Hz)", ylabel="Spectrum level (dB re 1 µPa²/Hz)")
         ax.tick_params(labelbottom=True)                                        # shared x axis: show the numbers on both panels
         ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1), labelcolor=INK)
@@ -647,6 +783,7 @@ def plot_range_per_species(results=None, ocean=None):    # range with vs. withou
     baseline = results[results.ship == "none"].set_index("species").range_km[species]
     y = np.arange(len(species))
     grid_end = RANGES[-1]/1000
+    limited = results.range_is_lower_limit.any()                               # only then show the end of the range grid
 
     with plt.rc_context(PLOT_STYLE):
         ncols = 3
@@ -665,7 +802,8 @@ def plot_range_per_species(results=None, ocean=None):    # range with vs. withou
                 r = sub[sub.ship_distance_km == d].set_index("species").range_km[species]
                 ax.scatter(r, y + dy, s=36, color=color, edgecolors="white", linewidths=1.5, zorder=3, label=f"Ship at {d:g} km")
             ax.scatter(baseline, y, s=70, facecolors="none", edgecolors=INK, linewidths=1.5, zorder=4, label="No ship")
-            ax.axvline(grid_end, color=INK_2, ls=":", lw=1, zorder=0)
+            if limited:
+                ax.axvline(grid_end, color=INK_2, ls=":", lw=1, zorder=0)
             ax.set_title(ship)
             ax.grid(axis="y", visible=False)
 
@@ -681,30 +819,138 @@ def plot_range_per_species(results=None, ocean=None):    # range with vs. withou
             a.set(xlabel="Communication range (km)", ylabel="Species")
 
         handles, labels = ax.get_legend_handles_labels()
-        fig.suptitle(f"Communication range with and without a ship ({model_label(ocean)})", x=0.01, ha="left", fontweight="bold", color=INK, fontsize=11)
+        fig.suptitle(f"Communication range with and without a ship, {model_label(ocean)}", x=0.01, ha="left", fontweight="bold", color=INK, fontsize=11)
         fig.legend(handles[::-1], labels[::-1], loc="upper left", bbox_to_anchor=(0.01, 0.955), ncol=len(handles), labelcolor=INK)
-        fig.text(0.01, 0.005, f"Dotted line: end of the range grid ({grid_end:,.0f} km). A range there is a lower limit.",
-                 color=INK_2, ha="left", va="bottom")
+        if limited:
+            fig.text(0.01, 0.005, f"Dotted line: end of the range grid ({grid_end:,.0f} km). A range there is a lower limit.",
+                     color=INK_2, ha="left", va="bottom")
         fig.tight_layout(rect=(0, 0.03, 1, 0.92))
     return fig
 
 
-def plot_tl_vs_range(ocean=None, frequencies=(25, 100, 400), depth=30.0):    # uniform-model TL vs range, source and receiver at 'depth' (m)
-    ocean = replace(OCEAN if ocean is None else ocean, propagation="uniform")
+def plot_mode_shapes(ocean=None, f=25.0, n_show=4):    # c(z) next to the first n_show mode shapes at f (Hz)
+    ocean = OCEAN if ocean is None else ocean
+    z = np.linspace(0, ocean.water_depth, 600)
+    k, phi = normal_modes(f, mode_ocean(ocean), tuple(float(d) for d in z))
+    order = np.argsort(-k.real)[:n_show]                                       # mode 1 = largest k_n = lowest phase speed
+    marks = [(SHIPS[0].depth, "ship"), (30.0, "whale")]                        # m
+
+    with plt.rc_context(PLOT_STYLE):
+        fig, (ax_c, ax) = plt.subplots(1, 2, sharey=True, figsize=(11, 5.8), gridspec_kw=dict(width_ratios=[1, 2]))
+        ax_c.plot(sound_speed_profile(z, ocean), z, color=INK, lw=2)
+        ax_c.set(title="Sound speed c(z)", xlabel="Sound speed (m/s)", ylabel="Depth (m)", ylim=(ocean.water_depth, 0))
+
+        scale = 0.42/np.abs(phi[:, order]).max()                               # widest mode fills 0.42 of the spacing
+        for i, n in enumerate(order, start=1):
+            shape = phi[:, n]*np.sign(phi[np.argmax(np.abs(phi[:, n])), n])     # the sign of a mode is arbitrary: largest peak to the right
+            ax.axvline(i, color=AXIS, lw=0.8, zorder=1)
+            ax.plot(i + scale*shape, z, color=SHIP_COLORS[0], lw=2, zorder=3)
+            ax.annotate(f"phase speed\n{2*np.pi*f/k[n].real:.1f} m/s", (i, 0.03), xycoords=("data", "axes fraction"), ha="center", va="bottom",
+                        color=INK_2, bbox=LABEL_BOX, zorder=4)
+        ax.set(title=f"First {n_show} of {k.size} trapped modes at {f:g} Hz", xlabel="Mode number n (curve: amplitude of mode n, same scale for all)",
+               ylabel="Depth (m)", xlim=(0.4, n_show + 0.6), xticks=range(1, n_show + 1))
+        ax.grid(axis="x", visible=False)
+        ax.tick_params(labelleft=True)
+
+        for a in (ax_c, ax):
+            a.axhline(ocean.sofar_axis_depth, color=INK_2, ls="--", lw=1, zorder=2)
+            for depth, _ in marks:
+                a.axhline(depth, color=SHIP_COLORS[1], lw=0.9, zorder=2)
+        ax_c.annotate(f"SOFAR axis ({ocean.sofar_axis_depth:g} m)", (1, ocean.sofar_axis_depth), xycoords=("axes fraction", "data"),
+                      xytext=(-4, -4), textcoords="offset points", ha="right", va="top", color=INK_2)
+        ax_c.annotate("Orange lines:\n" + "\n".join(f"{depth:g} m ({name})" for depth, name in marks), (1, marks[-1][0]),
+                      xycoords=("axes fraction", "data"), xytext=(-4, -28), textcoords="offset points", ha="right", va="top", color=INK_2)
+        fig.suptitle(f"Mode shapes, {model_label(ocean)}", x=0.01, ha="left", fontweight="bold", color=INK, fontsize=11)
+        fig.tight_layout()
+    return fig
+
+
+def plot_tl_field(ocean=None, f=25.0, whale_depth=30.0, r_end=200_000):    # TL over range and depth, source near the surface and on the axis
+    ocean = OCEAN if ocean is None else ocean
+    r = np.linspace(r_end/1000, r_end, 500)                                    # m
+    z = np.linspace(2, ocean.water_depth, 350)                                 # m
+    cmap = LinearSegmentedColormap.from_list("tl", HEAT_COLORS[::-1])          # less loss = more sound = darker
+
+    with plt.rc_context(PLOT_STYLE):
+        fig, axes = plt.subplots(2, 1, sharex=True, figsize=(10, 7.2), layout="constrained")
+        for ax, z_src, name in zip(axes, (whale_depth, ocean.sofar_axis_depth), ("near the surface", "on the SOFAR axis")):
+            image = ax.pcolormesh(r/1000, z, tl_field(r, z, f, ocean, z_src), cmap=cmap, vmin=60, vmax=140, shading="nearest", rasterized=True)
+            ax.axhline(ocean.sofar_axis_depth, color=INK, ls="--", lw=1)
+            ax.annotate("SOFAR axis", (1, ocean.sofar_axis_depth), xycoords=("axes fraction", "data"), xytext=(-5, 4),
+                        textcoords="offset points", ha="right", va="bottom", color=INK, bbox=LABEL_BOX)
+            ax.plot(0, z_src, "o", ms=9, color=SHIP_COLORS[1], mec="white", mew=1.5, clip_on=False, zorder=5)
+            ax.grid(False)
+            ax.tick_params(labelbottom=True)
+            ax.set(title=f"Source {name}, {z_src:g} m (orange dot)", xlabel="Range (km)", ylabel="Depth (m)",
+                   xlim=(0, r_end/1000), ylim=(ocean.water_depth, 0))
+        bar = fig.colorbar(image, ax=axes, label="Transmission loss (dB re 1 m)", extend="both", pad=0.02)
+        bar.ax.invert_yaxis()                                                  # less loss at the top
+        bar.outline.set_visible(False)
+        fig.suptitle(f"Transmission loss at {f:g} Hz, {model_label(ocean)}", x=0.01, ha="left", fontweight="bold", color=INK, fontsize=11)
+    return fig
+
+
+def plot_tl_vs_range(ocean=None, frequencies=(25, 50, 100), depth=30.0):    # TL vs range, source and receiver at 'depth' (m), plus axis to axis
+    ocean = OCEAN if ocean is None else ocean
+    axis = ocean.sofar_axis_depth
     r = np.logspace(1, 6, 500)                                                 # m, 10 m .. 1000 km
 
     with plt.rc_context(PLOT_STYLE):
         fig, ax = plt.subplots(figsize=(8, 5))
-        # The curves coincide at short range: thin lines on top of thick ones keep all of them visible
-        for f, color, lw in zip(frequencies, SHIP_COLORS, np.linspace(6, 1.2, len(frequencies))):
-            ax.plot(r/1000, transmission_loss(r, f, ocean, z_src=depth, z_rcv=depth), color=color, lw=lw, label=f"{f:g} Hz")
-        ax.axvline(ocean.transition_range/1000, color=INK_2, ls=":", lw=1.2)
-        ax.annotate(f"r0 = {ocean.transition_range/1000:g} km", (ocean.transition_range/1000, 0.03), xycoords=("data", "axes fraction"),
-                    xytext=(5, 0), textcoords="offset points", color=INK_2)
-        ax.set(xscale="log", xlim=(r[0]/1000, r[-1]/1000), xlabel="Range (km)", ylabel="Transmission loss (dB re 1 m)",
-               title=f"Transmission loss, source and receiver at {depth:g} m\n{model_label(ocean)}")
+        for f, color in zip(frequencies, SHIP_COLORS):
+            ax.plot(r/1000, transmission_loss(r, f, ocean, z_src=depth, z_rcv=depth), color=color, lw=2, label=f"{f:g} Hz, {depth:g} m to {depth:g} m")
+        ax.plot(r/1000, transmission_loss(r, frequencies[0], ocean, z_src=axis, z_rcv=axis), color=SHIP_COLORS[0], lw=2, ls="--",
+                label=f"{frequencies[0]:g} Hz, axis to axis ({axis:g} m)")
+        ax.set(xscale="log", xlim=(r[0]/1000, r[-1]/1000), ylim=(20, 180), xlabel="Range (km)", ylabel="Transmission loss (dB re 1 m)",
+               title=f"Transmission loss vs. range\n{model_label(ocean)}")
         ax.invert_yaxis()                                                      # more loss = lower, as usual for TL plots
         ax.legend(loc="upper right", labelcolor=INK, frameon=True, facecolor="white", edgecolor="none", framealpha=1)
+        fig.tight_layout()
+    return fig
+
+
+def plot_tl_vs_frequency(ocean=None, distances=(10_000, 50_000), whale_depth=30.0):    # TL vs frequency for a whale call and for ship noise
+    ocean = OCEAN if ocean is None else ocean
+    f = np.geomspace(15, 100, 200)                                             # Hz
+    ship_depth = SHIPS[0].depth
+    paths = [("Whale", whale_depth, SHIP_COLORS[0]), ("Ship", ship_depth, SHIP_COLORS[1])]
+
+    with plt.rc_context(PLOT_STYLE):
+        fig, ax = plt.subplots(figsize=(9.5, 5))
+        for d, style in zip(distances, ("-", "--")):
+            for name, z_src, color in paths:
+                ax.plot(f, transmission_loss(d, f, ocean, z_src=z_src, z_rcv=whale_depth), color=color, ls=style, lw=2,
+                        label=f"{name} {z_src:g} m to whale {whale_depth:g} m, {d/1000:g} km")
+        ticks = [15, 20, 30, 40, 50, 70, 100]
+        ax.set(xscale="log", xlim=(f[0], f[-1]), xlabel="Frequency (Hz)", ylabel="Transmission loss (dB re 1 m)",
+               title=f"Transmission loss vs. frequency\n{model_label(ocean)}")
+        ax.set_xticks(ticks, [f"{t:g}" for t in ticks])
+        ax.set_xticks([], minor=True)
+        ax.invert_yaxis()                                                      # more loss = lower
+        ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1), labelcolor=INK)
+        fig.tight_layout()
+    return fig
+
+
+def plot_depth_effect(listener, water, ocean=None):    # tables of run_depth_effect: (a) listener depth, (b) water depth
+    ocean = OCEAN if ocean is None else ocean
+    sp = next(s for s in SPECIES if s.nickname == DEPTH_EFFECT_SPECIES)
+    style = dict(color=SHIP_COLORS[0], lw=2, marker="o", ms=7, mec="white", mew=1.2)
+    model = "SOFAR model (normal modes)" if ocean.propagation == "sofar" else model_label(ocean)    # the water depth is in the panels
+
+    with plt.rc_context(PLOT_STYLE):
+        fig, (ax_a, ax_tl, ax_r) = plt.subplots(1, 3, figsize=(13, 4.6))
+        ax_a.plot(listener.listener_depth_m, listener.range_km, **style)
+        ax_a.set(title=f"(a) Range vs. listener depth\nwater depth {ocean.water_depth:g} m", xlabel="Listener depth (m)", ylabel="No-ship communication range (km)")
+        ax_tl.plot(water.water_depth_m, water.tl_db, **style)
+        ax_tl.set(title=f"(b) Loss at {DEPTH_EFFECT_TL_RANGE/1000:g} km, {DEPTH_EFFECT_TL_FREQ:g} Hz\n{sp.calling_depth:g} m to {sp.calling_depth:g} m",
+                  xlabel="Water depth (m)", ylabel="Transmission loss (dB re 1 m)")
+        ax_tl.invert_yaxis()                                                   # more loss = lower
+        ax_r.plot(water.water_depth_m, water.range_km, **style)
+        ax_r.set(title=f"(b) Range vs. water depth\nlistener at {sp.calling_depth:g} m", xlabel="Water depth (m)", ylabel="No-ship communication range (km)")
+        for ax in (ax_a, ax_r):
+            ax.set_ylim(0, 1.15*max(listener.range_km.max(), water.range_km.max()))    # same scale, so the two effects can be compared
+        fig.suptitle(f"Effect of depth, {sp.nickname.lower()} without a ship, {model}", x=0.01, ha="left", fontweight="bold", color=INK, fontsize=11)
         fig.tight_layout()
     return fig
 
@@ -732,9 +978,13 @@ def plot_solver_vs_uniform(check):           # check: one entry of solver_vs_uni
     return fig
 
 
-def plot_range_vs_distance(sweep, ocean=None):    # range (% of no-ship range) vs ship distance, one panel per species
+def plot_range_vs_distance(sweep, no_effect, ocean=None):    # range (% of no-ship range) vs ship distance, one panel per species
     ocean = OCEAN if ocean is None else ocean
     d_min, d_max = sweep.ship_distance_km.min(), sweep.ship_distance_km.max()
+    d_twice = 2*no_effect.no_effect_distance_km.max()                          # x axis: up to twice the largest no-effect distance ...
+    if d_twice < d_max:                                                        # (False if it is NaN)
+        step = 10**np.floor(np.log10(d_twice))
+        d_max = step*np.round(d_twice/step)                                    # ... rounded to one digit
 
     with plt.rc_context(PLOT_STYLE):
         ncols = 3
@@ -752,7 +1002,7 @@ def plot_range_vs_distance(sweep, ocean=None):    # range (% of no-ship range) v
             ax.set_visible(False)
 
         handles, labels = axes[0, 0].get_legend_handles_labels()
-        fig.suptitle(f"Communication range vs. ship distance, {d_min:g}-{d_max:g} km ({model_label(ocean)})",
+        fig.suptitle(f"Communication range vs. ship distance, {d_min:g}-{d_max:g} km, {model_label(ocean)}",
                      x=0.01, ha="left", fontweight="bold", color=INK, fontsize=11)
         fig.legend(handles, labels, loc="upper left", bbox_to_anchor=(0.005, 0.955), ncol=len(handles), labelcolor=INK)
         fig.tight_layout(rect=(0, 0, 1, 0.92))
@@ -762,32 +1012,37 @@ def plot_range_vs_distance(sweep, ocean=None):    # range (% of no-ship range) v
 def plot_received_vs_range(ocean=None, ship_distances=(1_000, 10_000, 100_000)):    # call level vs range, with the level needed to hear it
     ocean = OCEAN if ocean is None else ocean
     ship = next(s for s in SHIPS if s.name == EXAMPLE_SHIP)
-    r_end = 3_000_000                                                          # m, end of the x axis
+    r_end = RANGES[-1] if ocean.propagation == "uniform" else 300_000          # m, end of the x axis
+    shown = RANGES <= r_end
 
     with plt.rc_context(PLOT_STYLE):
         fig, axes = plt.subplots(1, len(EXAMPLE_SPECIES), squeeze=False, figsize=(12, 5.6))
         for ax, nickname in zip(axes.flat, EXAMPLE_SPECIES):
             sp = next(s for s in SPECIES if s.nickname == nickname)
             call = received_level(sp, RANGES, ocean)
-            ax.plot(RANGES/1000, call, color=SHIP_COLORS[1], lw=2.2, label="Received call level")
+            ax.plot(RANGES[shown]/1000, call[shown], color=SHIP_COLORS[1], lw=2.2, label="Received call level")
 
             cases = [("No ship", INK, noise_level_in_band(sp, ocean))]
             cases += [(f"{ship.name} at {d/1000:g} km", color, noise_level_in_band(sp, ocean, ship, d))
                       for d, color in zip(ship_distances, DISTANCE_COLORS)]
-            for name, color, noise in cases:
+            spacing = 0.09*np.ptp(call[shown])                                  # dB, smallest distance between two labels
+            y_label = np.inf
+            for name, color, noise in sorted(cases, key=lambda case: -case[2]):    # from the highest to the lowest line
                 needed = noise + sp.detection_threshold
                 r = communication_range(sp, noise, ocean)
-                ax.axhline(needed, color=color, lw=1.4, label=f"Noise + detection threshold: {name[0].lower() + name[1:]}")
-                ax.annotate(name, (1, needed), xycoords=("axes fraction", "data"), xytext=(4, 0), textcoords="offset points",
-                            ha="left", va="center", color=color)                # right of the axes, clear of the curve
+                ax.axhline(needed, color=color, lw=1.4, ls="--" if name == "No ship" else "-", zorder=2.5 if name == "No ship" else 2,
+                           label=f"Noise + detection threshold: {name[0].lower() + name[1:]}")
+                y_label = min(needed, y_label - spacing)
+                ax.annotate(f"{name}:\nrange {r/1000:.3g} km" if r < 1e6 else f"{name}:\nrange {r/1000:.0f} km", (1, needed),
+                            xycoords=("axes fraction", "data"), xytext=(1.04, y_label), textcoords=("axes fraction", "data"),
+                            ha="left", va="center", color=color, fontsize=8, linespacing=0.95,
+                            arrowprops=dict(arrowstyle="-", color=color, lw=0.8, shrinkA=0, shrinkB=0, relpos=(0, 0.5)))    # right of the axes, clear of the curve
                 if r > 0:
                     ax.plot(r/1000, needed, "o", ms=8, mfc="white", mec=color, mew=1.8, zorder=4)
-                    ax.annotate(f"{r/1000:.3g} km" if r < 1e6 else f"{r/1000:.0f} km", (r/1000, needed), xytext=(-6, -6),
-                                textcoords="offset points", ha="right", va="top", color=color, fontweight="bold", zorder=5)
             ax.set(title=nickname, xscale="log", xlim=(RANGES[0]/1000, r_end/1000), xlabel="Range (km)", ylabel="Level in the call band (dB re 1 µPa)")
 
         handles, labels = axes[0, 0].get_legend_handles_labels()
-        fig.suptitle(f"Received call level vs. range ({model_label(ocean)})", x=0.01, ha="left", fontweight="bold", color=INK, fontsize=11)
+        fig.suptitle(f"Received call level vs. range, {model_label(ocean)}", x=0.01, ha="left", fontweight="bold", color=INK, fontsize=11)
         fig.legend(handles, labels, loc="upper left", bbox_to_anchor=(0.005, 0.955), ncol=3, labelcolor=INK)
         fig.tight_layout(rect=(0, 0, 1, 0.86))
     return fig
@@ -816,39 +1071,44 @@ def plot_reduction_heatmap(results, ocean=None):    # % range reduction, species
         axes[0, 0].set_ylabel("Species")
         bar = fig.colorbar(image, ax=axes, label="Range reduction (%)", pad=0.02)
         bar.outline.set_visible(False)
-        fig.suptitle(f"Reduction of the communication range by a ship, in % ({model_label(ocean)})", x=0.01, ha="left",
+        fig.suptitle(f"Reduction of the communication range by a ship (%), {model_label(ocean)}", x=0.01, ha="left",
                      fontweight="bold", color=INK, fontsize=11)
     return fig
 
 
-def plot_sensitivity(sensitivity, ocean=None):    # no-ship range vs detection threshold, sea state and r0
+def plot_sensitivity(sensitivity, ocean=None):    # no-ship range vs detection threshold, sea state and sediment attenuation
     ocean = OCEAN if ocean is None else ocean
-    # parameter in the table, x label, scale to the plotted unit, baseline value(s)
-    panels = [("detection_threshold_db", "Detection threshold (SNR, dB)", 1, {sp.detection_threshold for sp in SPECIES}),
-              ("sea_state", "Sea state", 1, {ocean.sea_state}),
-              ("transition_range_m", "Transition range r0 (km)", 1/1000, {ocean.transition_range})]
+    # parameter in the table, x label, baseline value(s)
+    panels = [("detection_threshold_db", "Detection threshold (SNR, dB)", {sp.detection_threshold for sp in SPECIES}),
+              ("sea_state", "Sea state", {ocean.sea_state}),
+              ("bottom_attenuation_db_per_wavelength", "Seabed attenuation (dB per wavelength)", {ocean.bottom_attenuation})]
 
     with plt.rc_context(PLOT_STYLE):
         fig, axes = plt.subplots(1, 3, sharey=True, figsize=(12, 5.2))
-        for ax, (parameter, label, scale, baselines) in zip(axes, panels):
+        for ax, (parameter, label, baselines) in zip(axes, panels):
             for k, value in enumerate(baselines):
-                ax.axvline(value*scale, color=INK_2, ls=":", lw=1.2, label="Baseline value" if k == 0 else None)
+                ax.axvline(value, color=INK_2, ls=":", lw=1.2, label="Baseline value" if k == 0 else None)
             for sp, color in zip(SPECIES, SPECIES_COLORS):
                 sub = sensitivity[(sensitivity.parameter == parameter) & (sensitivity.species == sp.name)]
-                x = sub.value*scale
+                if sub.empty:                                                  # sediment attenuation: low-frequency species only
+                    continue
+                x = sub.value
                 limit = sub.range_is_lower_limit.to_numpy(dtype=bool)
                 ax.plot(x, sub.range_km, color=color, lw=1.8, marker="o", ms=5, markevery=list(np.flatnonzero(~limit)), label=sp.nickname)
                 ax.plot(x[limit], sub.range_km[limit], ls="none", marker="o", ms=10, mfc="none", mec=color, mew=1.8, zorder=4)
             ax.set(title=label.split(" (")[0], xlabel=label, ylabel="No-ship communication range (km)", yscale="log")
             ax.tick_params(labelleft=True)
         axes[1].set_xticks(SENS_SEA_STATE)
-        axes[2].set_xscale("log")
+        axes[2].set_xlim(left=0)
 
         handles, labels = axes[0].get_legend_handles_labels()
-        fig.suptitle(f"Sensitivity of the no-ship communication range ({model_label(ocean)})", x=0.01, ha="left", fontweight="bold", color=INK, fontsize=11)
+        fig.suptitle(f"Sensitivity of the no-ship communication range, {model_label(ocean)}", x=0.01, ha="left", fontweight="bold", color=INK, fontsize=11)
         fig.legend(handles, labels, loc="upper left", bbox_to_anchor=(0.005, 0.945), ncol=len(handles), labelcolor=INK)
-        fig.text(0.01, 0.01, f"Hollow marker: the call is still heard at the end of the range grid ({RANGES[-1]/1000:,.0f} km), so the range is a lower limit.",
-                 color=INK_2, ha="left", va="bottom")
+        note = (f"Seabed attenuation is varied only for species that call up to {SENS_BOTTOM_FMAX:g} Hz ("
+                + ", ".join(sp.nickname for sp in SPECIES if sp.f_max <= SENS_BOTTOM_FMAX) + "), to keep the run fast.")
+        if sensitivity.range_is_lower_limit.any():
+            note += f" Hollow marker: lower limit, the call is still heard at the end of the range grid ({RANGES[-1]/1000:,.0f} km)."
+        fig.text(0.01, 0.01, note, color=INK_2, ha="left", va="bottom")
         fig.tight_layout(rect=(0, 0.04, 1, 0.9))
     return fig
 
@@ -860,10 +1120,12 @@ def save_figure(fig, name):                  # PNG and PDF into FIG_DIR
 
 # ----------------------------------------------------------------------
 # 9. Run log and checks
-def check_lines(results, ocean, solver_checks):   # key numbers of one scenario table, to compare with CLAUDE.md
-    lines = [f"CHECK (water depth {ocean.water_depth:g} m, propagation {ocean.propagation})", "Uniform TL at 25 Hz:"]
-    for r in (100, 1_000, 10_000, 100_000):
-        lines.append(f"  {r/1000:>5g} km: {transmission_loss_homogeneous(r, 25.0, ocean):6.2f} dB")
+def check_lines(results, ocean, sofar, solver_checks):   # key numbers of the scenario table and the mode solver, to compare with CLAUDE.md
+    lines = [f"CHECK (water depth {ocean.water_depth:g} m, propagation {ocean.propagation})",
+             f"SOFAR model at {sofar['f']:g} Hz:",
+             f"  trapped modes {sofar['n_modes']}, of which {sofar['n_refracted']} touch neither surface nor seabed (WKB estimate {sofar['wkb']:.2f})",
+             f"  axis to axis: TL at 100 km {sofar['axis_100km']:.2f} dB, extra loss 100 -> 1000 km {sofar['axis_slope']:.2f} dB",
+             "  30 m to 30 m: TL at 1, 10, 100 km = " + ", ".join(f"{tl:.1f}" for tl in sofar["whale"]) + " dB"]
 
     lines.append("No ship:")
     nicknames = {sp.name: sp.nickname for sp in SPECIES}
@@ -895,80 +1157,136 @@ def check_lines(results, ocean, solver_checks):   # key numbers of one scenario 
     return lines
 
 
-def sweep_check_lines(sweep, no_effect, sensitivity):    # key numbers of the distance sweep and the sensitivity table
+def sweep_check_lines(sweep, no_effect, sensitivity, listener, water):    # key numbers of the sweep, the sensitivity table and the depth effect
     blue = "Balaenoptera musculus"
-    d_max = sweep.ship_distance_km.max()
+    d_min, d_max = sweep.ship_distance_km.min(), sweep.ship_distance_km.max()
     lines = [f"Distance sweep: rows {len(sweep)}, NaN {int(sweep.isna().sum().sum())}",
              f"Blue whale, smallest ship distance with range >= {NO_EFFECT_PCT:g} % of the no-ship range:"]
     for row in no_effect[no_effect.species == blue].itertuples():
         distance = f"not reached within {d_max:g} km" if np.isnan(row.no_effect_distance_km) else f"{row.no_effect_distance_km:.2f} km"
-        lines.append(f"  {row.ship:<30} {distance}   (range at {d_max:g} km: {row.range_pct_at_max_distance:.2f} %)")
+        if row.no_effect_distance_km == d_min:
+            distance += f" (start of the sweep, so {d_min:g} km or less)"
+        lines.append(f"  {row.ship:<30} {distance}")
 
-    lines.append("Blue whale, no-ship range_km:")
-    for parameter, values, label in (("detection_threshold_db", SENS_DT, "DT = {:g} dB"), ("sea_state", SENS_SEA_STATE, "sea state {:g}"),
-                                     ("transition_range_m", SENS_R0, "r0 = {:g} m")):
-        for value in (min(values), max(values)):
-            row = sensitivity[(sensitivity.species == blue) & (sensitivity.parameter == parameter) & (sensitivity.value == value)].iloc[0]
-            lines.append(f"  {label.format(value):<14} {row.range_km:8.2f}" + (" (lower limit, end of the range grid)" if row.range_is_lower_limit else ""))
+    lines.append("Sensitivity, no-ship range_km:")
+    nicknames = {sp.name: sp.nickname for sp in SPECIES}
+    for parameter, label in (("detection_threshold_db", "DT (dB)"), ("sea_state", "sea state"),
+                             ("bottom_attenuation_db_per_wavelength", "seabed attenuation (dB/wavelength)")):
+        table = sensitivity[sensitivity.parameter == parameter]
+        for species in table.species.unique() if parameter.startswith("bottom") else [blue]:
+            sub = table[table.species == species]
+            if parameter == "sea_state":                                       # only the extremes
+                sub = sub[sub.value.isin([min(SENS_SEA_STATE), max(SENS_SEA_STATE)])]
+            lines.append(f"  {nicknames[species]}, {label}: " + ", ".join(f"{v:g} -> {r:.2f}" for v, r in zip(sub.value, sub.range_km)))
+
+    lines += [f"Depth effect, {DEPTH_EFFECT_SPECIES.lower()} without a ship:",
+              "  range_km vs listener depth: " + ", ".join(f"{z:g} m -> {r:.1f}" for z, r in zip(listener.listener_depth_m, listener.range_km)),
+              f"  TL (dB) at {DEPTH_EFFECT_TL_RANGE/1000:g} km vs water depth: " + ", ".join(f"{z:g} m -> {tl:.1f}" for z, tl in zip(water.water_depth_m, water.tl_db)),
+              "  range_km vs water depth: " + ", ".join(f"{z:g} m -> {r:.1f}" for z, r in zip(water.water_depth_m, water.range_km))]
     return lines
 
 
-def settings_lines(oceans):
+def open_decision_lines(sensitivity):        # inputs the team still has to decide on or find a source for
+    def ranges(species, parameter):
+        return sensitivity[(sensitivity.species == species) & (sensitivity.parameter == parameter)]
+
+    att = ranges("Balaenoptera musculus", "bottom_attenuation_db_per_wavelength")
+    change = [f"{name} {np.ptp(ranges(species, 'bottom_attenuation_db_per_wavelength').range_km):.1f} km by seabed attenuation, "
+              f"{np.ptp(ranges(species, 'detection_threshold_db').range_km):.1f} km by detection threshold"
+              for name, species in (("blue whale", "Balaenoptera musculus"), ("fin whale", "Balaenoptera physalus"))]
+    return ["INPUT DECISIONS OPEN",
+            f"1. Seabed attenuation: {OCEAN.bottom_attenuation:g} dB per wavelength is assumed. Blue whale no-ship range "
+            + " / ".join(f"{r:.2f}" for r in att.range_km) + " km for " + " / ".join(f"{v:g}" for v in att.value) + " dB per wavelength.",
+            "   Largest minus smallest range over the tested values: " + "; ".join(change) + ".",
+            f"   The other seabed values are assumed too: sound speed {OCEAN.bottom_sound_speed:g} m/s, density {OCEAN.bottom_density:g} x water.",
+            "2. Detection threshold 5 dB has no source.",
+            "3. Ship spectra must be monopole source levels (the model already includes the surface reflection) and have no source yet.",
+            "4. Blue whale band: 15-40 Hz is used, the song in the source is 15-19 Hz.",
+            "5. Ambient noise: the Wenz curves are a deep-water value, used here at 10-30 m depth."]
+
+
+def settings_lines(ocean):
     lines = ["SETTINGS", f"RUN_NAME: {RUN_NAME}", "Detection thresholds (SNR, dB): "
              + ", ".join(f"{sp.nickname} {sp.detection_threshold:g}" for sp in SPECIES),
-             "Ship distances (km): " + ", ".join(f"{d/1000:g}" for d in SHIP_DISTANCES),
+             "Ship distances (km): " + ", ".join(f"{d/1000:g}" for d in SHIP_DISTANCES) + "; heatmap: " + ", ".join(f"{d/1000:g}" for d in HEATMAP_DISTANCES),
              f"Solver check: {RUN_SOLVER_CHECK}, frequencies (Hz): " + ", ".join(f"{f:g}" for f in SOLVER_CHECK_FREQS),
              f"Sweep: {len(SWEEP_DISTANCES)} ship distances, {SWEEP_DISTANCES[0]/1000:g}-{SWEEP_DISTANCES[-1]/1000:g} km, NO_EFFECT_PCT {NO_EFFECT_PCT:g}",
-             f"Sensitivity: DT {SENS_DT} dB, sea state {SENS_SEA_STATE}, r0 {SENS_R0} m"]
-    for ocean in oceans:
-        lines.append(f"Ocean: water depth {ocean.water_depth:g} m, propagation {ocean.propagation}, "
-                     f"sea state {ocean.sea_state}, shipping activity {ocean.shipping_activity:g}")
+             f"Sensitivity: DT {SENS_DT} dB, sea state {SENS_SEA_STATE}, seabed attenuation {SENS_BOTTOM_ATT} dB per wavelength (species up to {SENS_BOTTOM_FMAX:g} Hz)",
+             f"Modes: {wave_frequencies().size} frequencies, {WAVE_MIN_FREQ:g}-{WAVE_MAX_FREQ:g} Hz, {WAVE_POINTS_PER_WAVELENGTH} points per wavelength, "
+             f"sediment layer {WAVE_SEDIMENT_WAVELENGTHS} wavelengths"]
+    lines += [f"Ocean: water depth {ocean.water_depth:g} m, propagation {ocean.propagation}, SOFAR axis {ocean.sofar_axis_depth:g} m, "
+              f"sea state {ocean.sea_state}, shipping activity {ocean.shipping_activity:g}",
+              f"Seabed: sound speed {ocean.bottom_sound_speed:g} m/s, density {ocean.bottom_density:g} x water, attenuation {ocean.bottom_attenuation:g} dB per wavelength"]
     return lines
 
 
 # ----------------------------------------------------------------------
 # Main
 def main():
-    start = time.perf_counter()
-    oceans = [OCEAN, OCEAN_DEEP]
+    start = last = time.perf_counter()
+    steps = []                                                                 # run time per step
 
-    # One table with both water depths
-    tables = [run_scenarios(ocean=ocean) for ocean in oceans]
-    for ocean, table in zip(oceans, tables):
-        table.insert(0, "water_depth_m", ocean.water_depth)
-    pd.concat(tables, ignore_index=True).to_csv(TABLE_DIR / "results.csv", index=False)
+    def step_done(name):
+        nonlocal last
+        now = time.perf_counter()
+        steps.append(f"  {name:<40} {now - last:6.1f} s")
+        last = now
 
-    # Only the sound speed plot depends on the water depth, so the other figures are made once
-    for ocean in oceans:
-        save_figure(plot_ssp_with_depths(ocean), f"ssp_{ocean.water_depth:g}m")
-    save_figure(plot_spectra_overlap(OCEAN), "spectra_overlap")
-    save_figure(plot_range_per_species(tables[0], OCEAN), "range_per_species")
+    # Normal modes at every mode frequency; all later steps in this water depth reuse them
+    if OCEAN.propagation == "sofar":
+        for f in wave_frequencies():
+            normal_modes(f, mode_ocean(OCEAN), mode_depths(OCEAN))
+    sofar = check_sofar_model(OCEAN)
+    step_done("normal modes (all frequencies)")
+
+    # SQ1: how c(z) shapes the propagation
+    save_figure(plot_ssp_with_depths(OCEAN), "ssp")
+    save_figure(plot_mode_shapes(OCEAN), "mode_shapes")
+    save_figure(plot_tl_field(OCEAN), "tl_field")
     save_figure(plot_tl_vs_range(OCEAN), "tl_vs_range")
+    step_done("SQ1 figures")
 
-    # Distance sweep, example levels, heatmap and sensitivity
-    start_sweep = time.perf_counter()
+    # SQ2: frequency, listening depth and water depth
+    save_figure(plot_tl_vs_frequency(OCEAN), "tl_vs_frequency")
+    listener, water = run_depth_effect(OCEAN)
+    save_figure(plot_depth_effect(listener, water, OCEAN), "depth_effect")
+    step_done("SQ2 figures (depth effect: new modes)")
+
+    # SQ3: communication range per species, with and without a ship
+    results = run_scenarios(ocean=OCEAN)
+    results.insert(0, "water_depth_m", OCEAN.water_depth)
+    results.to_csv(TABLE_DIR / "results.csv", index=False)
+    step_done("SQ3 scenarios")
     sweep = run_sweep(OCEAN)
     no_effect = no_effect_table(sweep)
-    sensitivity = run_sensitivity(OCEAN)
     sweep.to_csv(TABLE_DIR / "sweep.csv", index=False)
     no_effect.to_csv(TABLE_DIR / "no_effect_distance.csv", index=False)
-    sensitivity.to_csv(TABLE_DIR / "sensitivity.csv", index=False)
-    save_figure(plot_range_vs_distance(sweep, OCEAN), "range_vs_distance")
+    step_done("SQ3 distance sweep")
+    save_figure(plot_spectra_overlap(OCEAN), "spectra_overlap")
     save_figure(plot_received_vs_range(OCEAN), "received_vs_range")
-    save_figure(plot_reduction_heatmap(run_scenarios(distances=[10_000, 100_000], ocean=OCEAN), OCEAN), "reduction_heatmap")
+    save_figure(plot_range_per_species(results, OCEAN), "range_per_species")
+    save_figure(plot_range_vs_distance(sweep, no_effect, OCEAN), "range_vs_distance")
+    save_figure(plot_reduction_heatmap(run_scenarios(distances=HEATMAP_DISTANCES, ocean=OCEAN), OCEAN), "reduction_heatmap")
+    step_done("SQ3 figures")
+
+    # SQ4: sensitivity to the assumptions
+    sensitivity = run_sensitivity(OCEAN)
+    sensitivity.to_csv(TABLE_DIR / "sensitivity.csv", index=False)
     save_figure(plot_sensitivity(sensitivity, OCEAN), "sensitivity")
-    sweep_time = time.perf_counter() - start_sweep
+    step_done("SQ4 sensitivity (seabed: new modes)")
 
     # Validation of the uniform model (slow, see RUN_SOLVER_CHECK)
     solver_checks = solver_vs_uniform_check(OCEAN)
     if solver_checks:
         save_figure(plot_solver_vs_uniform(solver_checks[0]), "solver_vs_uniform")
+        step_done("Helmholtz solver check")
 
-    checks = check_lines(tables[0], OCEAN, solver_checks) + sweep_check_lines(sweep, no_effect, sensitivity)
-    run_time = f"Run time: {time.perf_counter() - start:.1f} s (sweep, example levels, heatmap and sensitivity: {sweep_time:.1f} s)"
-    log = settings_lines(oceans) + [run_time, ""] + checks
+    checks = check_lines(results, OCEAN, sofar, solver_checks) + sweep_check_lines(sweep, no_effect, sensitivity, listener, water)
+    run_time = [f"RUN TIME {time.perf_counter() - start:.1f} s"] + steps
+    decisions = open_decision_lines(sensitivity)
+    log = settings_lines(OCEAN) + [""] + checks + [""] + run_time + [""] + decisions
     (RUN_DIR / "run_log.txt").write_text("\n".join(log) + "\n", encoding="utf-8")
-    print("\n".join(checks + ["", run_time, f"Output: {RUN_DIR}"]))
+    print("\n".join(checks + [""] + run_time + [f"Output: {RUN_DIR}"]))
 
     if SHOW:
         plt.show()
